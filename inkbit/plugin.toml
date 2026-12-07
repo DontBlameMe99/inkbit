@@ -1,0 +1,21 @@
+id = "dontblameme/inkbit"
+name = "Inkbit"
+version = "0.1.0"
+plugin_api = 48
+author = "DontBlameMe"
+license = "GPL-3.0-or-later"
+description = "Show a configurable text label in the Noctalia bar."
+tags = ["bar", "indicator", "utility"]
+icon = "notes"
+dependencies = []
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"
+
+  [[widget.setting]]
+key = "text"
+label_key = "settings.text.label"
+description_key = "settings.text.description"
+type = "string"
+default = "Inkbit"

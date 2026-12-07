@@ -1,0 +1,8 @@
+{
+  "settings": {
+    "text": {
+      "description": "Text shown in the bar.",
+      "label": "Text"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+# Noctalia plugin catalog for this source repository. The plugin manager reads
+# it from the source clone to discover plugins without a full checkout.
+[[plugin]]
+id = "dontblameme/inkbit"
+name = "Inkbit"
+version = "0.1.0"
+author = "DontBlameMe"
+license = "GPL-3.0-or-later"
+dependencies = []
+icon = "notes"
+description = "Show a configurable text label in the Noctalia bar."
+deprecated = false
+plugin_api = 48
+tags = ["bar", "indicator", "utility"]

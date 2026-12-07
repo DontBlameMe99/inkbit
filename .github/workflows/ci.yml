@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Plugin manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate plugin manifest
+        uses: noctalia-dev/official-plugins/.github/actions/validate-plugins@5dc1d19b1aa6be331ee6506034dc8448aca5c446 # main
+        with:
+          profile: community
+          root: ${{ github.workspace }}
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Check the catalog matches the manifest
+        run: python3 .github/scripts/check-catalog.py
+
+      - name: Check licenses and advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+      - name: Check the generated plugin directory
+        run: |
+          cargo run --release -- emit "$RUNNER_TEMP/plugin" inkbit-helper
+          diff -r --exclude=inkbit-helper "$RUNNER_TEMP/plugin" inkbit
+
+      - name: Check the committed helper
+        run: |
+          test -x inkbit/inkbit-helper
+          if readelf -d inkbit/inkbit-helper 2>/dev/null | grep -q NEEDED; then
+            echo "inkbit-helper is dynamically linked" >&2
+            exit 1
+          fi
+          echo "inkbit-helper is statically linked"
