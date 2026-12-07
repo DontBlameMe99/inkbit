@@ -62,6 +62,12 @@ A heading that is not in the file, was removed, or is set on a plain file reads
 as the error color. It does not fall back to the whole file. Matching is
 case-insensitive, and the first matching heading wins.
 
+## Usage
+
+Add the widget to a bar, pick a note, and optionally type a heading. Click the
+glyph to open the note. The color shows whether the note has content, is empty,
+or the watched heading is missing.
+
 ## Performance
 
 The helper watches the note's directory with inotify. Nothing wakes while the

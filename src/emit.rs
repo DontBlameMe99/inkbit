@@ -39,6 +39,10 @@ fn failure(message: &str) -> ExitCode {
 
 fn emit(dir: &Path, helper: &str) -> io::Result<()> {
     build_plugin().emit(dir, helper)?;
+    fs::copy(
+        Path::new("assets/inkbit-thumbnail.webp"),
+        dir.join("thumbnail.webp"),
+    )?;
 
     let path = dir.join("lib/bridge.luau");
     let source = fs::read_to_string(&path)?;
