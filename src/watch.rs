@@ -9,11 +9,12 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use noctalia_rs::Op;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
 
 use crate::note::{self, State};
@@ -23,20 +24,19 @@ use crate::sync::lock;
 /// plugin id, so it stays `inkbit.state` while the id is `dontblameme/inkbit`.
 pub const STATE_KEY: &str = "inkbit.state";
 
+/// How long the note gets to settle after a write before it is read.
 const DEBOUNCE: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug)]
-struct Target {
+struct Watching {
+    /// The configured path, so an unchanged one is not resolved again, even if
+    /// it now resolves somewhere else.
+    source: PathBuf,
     path: PathBuf,
     section: Option<String>,
 }
 
-struct Installed {
-    parent: PathBuf,
-}
-
-static TARGET: Mutex<Option<Target>> = Mutex::new(None);
-static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
+static WATCHING: Mutex<Option<Watching>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
 static SEEN: Mutex<Option<State>> = Mutex::new(None);
 
@@ -44,41 +44,37 @@ static SEEN: Mutex<Option<State>> = Mutex::new(None);
 /// widget will only refresh on its own events.
 #[must_use]
 pub fn configure(path: &Path, section: Option<String>) -> bool {
-    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let parent = target
+    let mut watching = lock(&WATCHING);
+    if let Some(current) =
+        watching.as_mut().filter(|current| current.source == path)
+    {
+        current.section = section;
+        return true;
+    }
+    *watching = None;
+
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let parent = resolved
         .parent()
         .unwrap_or_else(|| Path::new("/"))
         .to_path_buf();
-    *lock(&TARGET) = Some(Target {
-        path: target,
+    let Ok(watcher) = start(&parent) else {
+        *lock(&WATCHER) = None;
+        return false;
+    };
+    *lock(&WATCHER) = Some(watcher);
+    *watching = Some(Watching {
+        source: path.to_path_buf(),
+        path: resolved,
         section,
     });
-
-    let mut installed = lock(&INSTALLED);
-    if installed
-        .as_ref()
-        .is_some_and(|current| current.parent == parent)
-    {
-        return true;
-    }
-
-    let mut watcher = lock(&WATCHER);
-    *watcher = None;
-    *installed = None;
-    let started = start(&parent);
-    if started.is_err() {
-        return false;
-    }
-    *watcher = started.ok();
-    *installed = Some(Installed { parent });
     true
 }
 
 /// Stops watching, used when no note is configured and on exit.
 pub fn stop() {
+    *lock(&WATCHING) = None;
     *lock(&WATCHER) = None;
-    *lock(&INSTALLED) = None;
-    *lock(&TARGET) = None;
     *lock(&SEEN) = None;
 }
 
@@ -103,29 +99,49 @@ pub fn tick() -> u64 {
 }
 
 fn start(parent: &Path) -> notify::Result<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(handle)?;
+    let (sender, receiver) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        if about_the_note(&event) {
+            let _ = sender.send(());
+        }
+    })?;
     watcher.watch(parent, RecursiveMode::NonRecursive)?;
+    thread::spawn(move || settle(&receiver));
     Ok(watcher)
 }
 
-fn handle(incoming: notify::Result<notify::Event>) {
+/// Whether an event means the note has to be read again. A watcher error counts
+/// too: events may have been dropped and the state is no longer trustworthy.
+fn about_the_note(incoming: &notify::Result<Event>) -> bool {
     let Ok(event) = incoming else {
-        return;
+        return true;
     };
     if matches!(event.kind, EventKind::Access(_)) {
-        return;
+        return false;
     }
-    let Some(target) = lock(&TARGET).clone() else {
-        return;
+    let watching = lock(&WATCHING);
+    let Some(current) = watching.as_ref() else {
+        return false;
     };
-    if !event.paths.iter().any(|path| same_file(path, &target.path)) {
-        return;
-    }
-    // Editors truncate then write, so let the save settle before reading.
-    thread::sleep(DEBOUNCE);
-    let state = note::read(&target.path, target.section.as_deref());
-    if remember(&state) {
-        emit(&Op::state(STATE_KEY, json!({ "tick": tick() })));
+    event
+        .paths
+        .iter()
+        .any(|path| same_file(path, &current.path))
+}
+
+/// Reads once the writes have stopped, so a save that arrives as several events
+/// costs one read and publishes one tick.
+fn settle(receiver: &Receiver<()>) {
+    while receiver.recv().is_ok() {
+        while receiver.recv_timeout(DEBOUNCE).is_ok() {}
+        let watching = lock(&WATCHING).clone();
+        let Some(target) = watching else {
+            continue;
+        };
+        let state = note::read(&target.path, target.section.as_deref());
+        if remember(&state) {
+            emit(&Op::state(STATE_KEY, json!({ "tick": tick() })));
+        }
     }
 }
 
@@ -174,6 +190,34 @@ mod tests {
 
         let reached = (0..100).any(|_| {
             if seen() == Some(State::Content) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "waiting on a real file watcher"
+    )]
+    #[test]
+    fn a_burst_of_writes_publishes_the_settled_state() {
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let path = directory.join("note.md");
+        fs::write(&path, "").expect("empty note");
+        assert!(configure(&path, None));
+        let _ = remember(&State::Content);
+
+        for text in ["one", "", "two", ""] {
+            fs::write(&path, text).expect("write");
+        }
+
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));

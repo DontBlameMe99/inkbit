@@ -22,7 +22,14 @@ const GLYPH_SIZE: u32 = 16;
 /// The host starts a 250ms update timer for every widget that defines
 /// `update()`. Nothing here polls, so the timer is parked at a day.
 const IDLE_INTERVAL_MS: u64 = 86_400_000;
+/// A failed watch gets no events, so the parked timer becomes a slow retry that
+/// lands on the normal render path and installs the watch again.
+const RETRY_INTERVAL_MS: u64 = 30_000;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "shown and watched say different things about the bar"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Drawn {
     state: State,
@@ -31,6 +38,7 @@ struct Drawn {
     heading: Option<String>,
     name: String,
     role: String,
+    watching: bool,
 }
 
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
@@ -122,6 +130,7 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         heading,
         name: target_name(&target),
         role,
+        watching: !watch_failed,
     };
 
     let mut cache = lock(&DRAWN);
@@ -131,11 +140,14 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     *cache = Some(drawn.clone());
     drop(cache);
 
-    let mut ops = vec![Op::SetInterval {
-        ms: IDLE_INTERVAL_MS,
-    }];
+    let interval = if drawn.watching {
+        IDLE_INTERVAL_MS
+    } else {
+        RETRY_INTERVAL_MS
+    };
+    let mut ops = vec![Op::SetInterval { ms: interval }];
     ops.extend(bar_ops(ctx, &drawn));
-    if watch_failed {
+    if !drawn.watching {
         ops.push(Op::log_static("inkbit: could not watch the note"));
     }
     ops
@@ -305,6 +317,12 @@ mod tests {
     fn visible(ops: &[Op]) -> bool {
         ops.iter()
             .any(|op| matches!(op, Op::BarVisible { visible: true }))
+    }
+
+    fn interval(ops: &[Op], ms: u64) -> bool {
+        ops.iter().any(
+            |op| matches!(op, Op::SetInterval { ms: value } if *value == ms),
+        )
     }
 
     #[test]
@@ -505,6 +523,23 @@ mod tests {
         let text = serde_json::to_value(&ops).expect("ops").to_string();
         assert!(text.contains("Has content"));
         assert!(text.contains("Open note"));
+        reset();
+    }
+
+    #[test]
+    fn a_failed_watch_retries_on_the_host_timer() {
+        let _guard = test_context::lock();
+        reset();
+        let directory = test_context::temp_dir();
+        let path = directory.join("later/note.md");
+
+        let ops = update(&context(&path, false)).expect("first render");
+        assert!(interval(&ops, RETRY_INTERVAL_MS));
+
+        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let ops = update(&context(&path, false)).expect("retry render");
+        assert!(interval(&ops, IDLE_INTERVAL_MS));
+        assert!(update(&context(&path, false)).expect("again").is_empty());
         reset();
     }
 }

@@ -14,8 +14,8 @@ runs all day, so it must cost almost nothing while it counts down. We regularly
 audit for performance regressions, often caused by redrawing an indicator that
 did not change, waking the service more often than the text on screen changes,
 and slow rendering of the panel. Make sure all changes are considerate of
-performance impact. The render caches, `redraw`, and the `schedule.rs` modules
-exist for this reason: do not bypass them.
+performance impact. The render cache in `widget.rs` and the watcher in
+`watch.rs` exist for this reason: do not bypass them.
 
 ### Generated Output Is Never Edited
 
