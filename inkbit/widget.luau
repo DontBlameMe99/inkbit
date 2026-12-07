@@ -1,7 +1,7 @@
 --!nonstrict
 
 local bridge = require("./lib/bridge.luau")
-bridge.setup("widget", { "text" })
+bridge.setup("widget", { "path", "heading", "open_command", "content_color", "empty_color", "error_color", "glyph", "hide_when_empty" })
 
 function onClick() bridge.call("click") end
 function onRightClick() bridge.call("right_click") end

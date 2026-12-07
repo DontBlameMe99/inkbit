@@ -49,11 +49,28 @@
         "type": "github"
       }
     },
+    "noctalia-rs": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796566564,
+        "narHash": "sha256-yBdPXLCZZN830QCJpLhHsYQ1QiSQFFp6aB1lSPeeUNk=",
+        "owner": "lumi673",
+        "repo": "noctalia-rs",
+        "rev": "36ef7ef0e55c3af92f51cf43d67fe217dd23e421",
+        "type": "github"
+      },
+      "original": {
+        "owner": "lumi673",
+        "repo": "noctalia-rs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "crane": "crane",
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
+        "noctalia-rs": "noctalia-rs",
         "rust-overlay": "rust-overlay"
       }
     },

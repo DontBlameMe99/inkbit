@@ -123,7 +123,9 @@ thing that writes PNGs, so omit them for behavior-only runs and add them for PR
 images.
 
 The harness needs `umbriel`, `noctalia`, `grim`, `dbus-run-session`, and
-`noctalia-harness` on `PATH`.
+`noctalia-harness` on `PATH`. The dev shell provides `noctalia-harness`, built
+from the pinned `noctalia-rs` input. Without the shell, `nix build .#harness`
+writes the same binary to `./result/bin/noctalia-harness`.
 
 ## Pull Requests
 

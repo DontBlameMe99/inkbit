@@ -6,8 +6,9 @@ author = "DontBlameMe"
 license = "GPL-3.0-or-later"
 dependencies = []
 tags = ["bar", "indicator", "utility"]
-icon = "notes"
-description = "Show a configurable text label in the Noctalia bar."
+icon = "note"
+description = "Show a bar indicator while a note has content."
+assets = ["assets/inkbit-thumbnail.webp"]
 
 [[widget]]
 id = "widget"
@@ -15,8 +16,129 @@ entry = "widget.luau"
 handler = "widget"
 
   [[widget.setting]]
-  key = "text"
+  key = "path"
+  type = "file"
+  label_key = "settings.path.label"
+  description_key = "settings.path.description"
+  default = ""
+
+  [[widget.setting]]
+  key = "heading"
   type = "string"
-  label_key = "settings.text.label"
-  description_key = "settings.text.description"
-  default = "Inkbit"
+  label_key = "settings.heading.label"
+  description_key = "settings.heading.description"
+  default = ""
+
+  [[widget.setting]]
+  key = "open_command"
+  type = "string"
+  label_key = "settings.open_command.label"
+  description_key = "settings.open_command.description"
+  default = "xdg-open"
+
+  [[widget.setting]]
+  key = "content_color"
+  type = "select"
+  label_key = "settings.content_color.label"
+  description_key = "settings.content_color.description"
+  default = "primary"
+
+  [[widget.setting.options]]
+  value = "primary"
+  label_key = "settings.color.primary"
+
+  [[widget.setting.options]]
+  value = "secondary"
+  label_key = "settings.color.secondary"
+
+  [[widget.setting.options]]
+  value = "tertiary"
+  label_key = "settings.color.tertiary"
+
+  [[widget.setting.options]]
+  value = "error"
+  label_key = "settings.color.error"
+
+  [[widget.setting.options]]
+  value = "on_surface"
+  label_key = "settings.color.on_surface"
+
+  [[widget.setting.options]]
+  value = "on_surface_variant"
+  label_key = "settings.color.on_surface_variant"
+
+  [[widget.setting]]
+  key = "empty_color"
+  type = "select"
+  label_key = "settings.empty_color.label"
+  description_key = "settings.empty_color.description"
+  default = "on_surface_variant"
+
+  [[widget.setting.options]]
+  value = "primary"
+  label_key = "settings.color.primary"
+
+  [[widget.setting.options]]
+  value = "secondary"
+  label_key = "settings.color.secondary"
+
+  [[widget.setting.options]]
+  value = "tertiary"
+  label_key = "settings.color.tertiary"
+
+  [[widget.setting.options]]
+  value = "error"
+  label_key = "settings.color.error"
+
+  [[widget.setting.options]]
+  value = "on_surface"
+  label_key = "settings.color.on_surface"
+
+  [[widget.setting.options]]
+  value = "on_surface_variant"
+  label_key = "settings.color.on_surface_variant"
+
+  [[widget.setting]]
+  key = "error_color"
+  type = "select"
+  label_key = "settings.error_color.label"
+  description_key = "settings.error_color.description"
+  default = "error"
+
+  [[widget.setting.options]]
+  value = "primary"
+  label_key = "settings.color.primary"
+
+  [[widget.setting.options]]
+  value = "secondary"
+  label_key = "settings.color.secondary"
+
+  [[widget.setting.options]]
+  value = "tertiary"
+  label_key = "settings.color.tertiary"
+
+  [[widget.setting.options]]
+  value = "error"
+  label_key = "settings.color.error"
+
+  [[widget.setting.options]]
+  value = "on_surface"
+  label_key = "settings.color.on_surface"
+
+  [[widget.setting.options]]
+  value = "on_surface_variant"
+  label_key = "settings.color.on_surface_variant"
+
+  [[widget.setting]]
+  key = "glyph"
+  type = "glyph"
+  label_key = "settings.glyph.label"
+  description_key = "settings.glyph.description"
+  default = "note"
+
+  [[widget.setting]]
+  key = "hide_when_empty"
+  type = "bool"
+  label_key = "settings.hide_when_empty.label"
+  description_key = "settings.hide_when_empty.description"
+  default = false
