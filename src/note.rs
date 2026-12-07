@@ -7,7 +7,7 @@
 
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// The note's dialect, read from its extension.
@@ -100,81 +100,127 @@ pub fn resolve(raw: &str) -> Target {
 }
 
 /// Reads `path` and reports its state under `section`.
+///
+/// The scan stops as soon as the answer cannot change any more, so a note with
+/// content costs a few lines instead of the whole file.
 #[must_use]
 pub fn read(path: &Path, section: Option<&str>) -> State {
-    match fs::read_to_string(path) {
-        Ok(text) => presence(&text, Kind::of(path), section),
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            State::Problem(Problem::MissingFile)
+            return State::Problem(Problem::MissingFile);
         }
-        Err(_) => State::Problem(Problem::Unreadable),
+        Err(_) => return State::Problem(Problem::Unreadable),
+    };
+    let mut scan = Scan::new(Kind::of(path), section);
+    for line in BufReader::new(file).lines() {
+        let Ok(text) = line else {
+            return State::Problem(Problem::Unreadable);
+        };
+        if let Some(state) = scan.line(&text) {
+            return state;
+        }
     }
+    scan.finish()
 }
 
 /// Reports whether `text` holds content, optionally only under `section`.
+#[cfg(test)]
 #[must_use]
 pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
-    let Some(name) = section.map(str::trim).filter(|value| !value.is_empty())
-    else {
-        return if has_text(text) {
+    let mut scan = Scan::new(kind, section);
+    for line in text.lines() {
+        if let Some(state) = scan.line(line) {
+            return state;
+        }
+    }
+    scan.finish()
+}
+
+/// One pass over a note's lines, answering as soon as the state can no longer
+/// change.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a fence and a section's content are independent"
+)]
+struct Scan<'a> {
+    kind: Kind,
+    name: Option<&'a str>,
+    level: Option<usize>,
+    content: bool,
+    fence: bool,
+}
+
+impl<'a> Scan<'a> {
+    fn new(kind: Kind, section: Option<&'a str>) -> Self {
+        Self {
+            kind,
+            name: section.map(str::trim).filter(|value| !value.is_empty()),
+            level: None,
+            content: false,
+            fence: false,
+        }
+    }
+
+    /// The state, when `line` settles it.
+    fn line(&mut self, line: &str) -> Option<State> {
+        if self.name.is_none() {
+            return (!line.trim().is_empty()).then_some(State::Content);
+        }
+        if !self.kind.markup() {
+            return Some(State::Problem(Problem::MissingHeading));
+        }
+        if is_fence(line) {
+            self.fence = !self.fence;
+            return None;
+        }
+        if !self.fence
+            && let Some((depth, title)) = parse_heading(line, self.kind)
+        {
+            return self.heading(depth, title);
+        }
+        if self.level.is_some() && !line.trim().is_empty() {
+            self.content = true;
+            return Some(State::Content);
+        }
+        None
+    }
+
+    fn heading(&mut self, depth: usize, title: &str) -> Option<State> {
+        if self.level.is_some_and(|level| depth <= level) {
+            return Some(self.settled());
+        }
+        let found = self.name.is_some_and(|name| same_heading(title, name));
+        if self.level.is_none() && found {
+            self.level = Some(depth);
+        }
+        None
+    }
+
+    const fn finish(&self) -> State {
+        match self.level {
+            Some(_) => self.settled(),
+            None if self.name.is_none() => State::Empty,
+            None => State::Problem(Problem::MissingHeading),
+        }
+    }
+
+    const fn settled(&self) -> State {
+        if self.content {
             State::Content
         } else {
             State::Empty
-        };
-    };
-    if !kind.markup() {
-        return State::Problem(Problem::MissingHeading);
-    }
-    section_state(text, kind, name)
-}
-
-fn has_text(text: &str) -> bool {
-    text.lines().any(|line| !line.trim().is_empty())
-}
-
-#[expect(
-    clippy::excessive_nesting,
-    reason = "one pass over lines with a fence and a section state"
-)]
-fn section_state(text: &str, kind: Kind, name: &str) -> State {
-    let mut in_fence = false;
-    let mut level = None;
-    let mut content = false;
-    for line in text.lines() {
-        if is_fence(line) {
-            in_fence = !in_fence;
-            continue;
         }
-        if in_fence {
-            content = content || (level.is_some() && !line.trim().is_empty());
-            continue;
-        }
-        if let Some((depth, title)) = parse_heading(line, kind) {
-            if level.is_some_and(|target| depth <= target) {
-                return if content {
-                    State::Content
-                } else {
-                    State::Empty
-                };
-            }
-            if level.is_none() && same_heading(&title, name) {
-                level = Some(depth);
-            }
-            continue;
-        }
-        if level.is_some() && !line.trim().is_empty() {
-            content = true;
-        }
-    }
-    match level {
-        Some(_) if content => State::Content,
-        Some(_) => State::Empty,
-        None => State::Problem(Problem::MissingHeading),
     }
 }
 
-fn same_heading(left: &str, right: &str) -> bool {
-    left.trim().to_lowercase() == right.trim().to_lowercase()
+fn same_heading(found: &str, wanted: &str) -> bool {
+    let heading = found.trim();
+    let target = wanted.trim();
+    if heading.is_ascii() && target.is_ascii() {
+        return heading.eq_ignore_ascii_case(target);
+    }
+    heading.to_lowercase() == target.to_lowercase()
 }
 
 /// Turns a heading setting into the text to match. A Markdown or Typst marker
@@ -205,7 +251,7 @@ fn is_fence(line: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
-fn parse_heading(line: &str, kind: Kind) -> Option<(usize, String)> {
+fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
     match kind {
         Kind::Markdown => markdown_heading(line),
         Kind::Typst => typst_heading(line),
@@ -213,7 +259,7 @@ fn parse_heading(line: &str, kind: Kind) -> Option<(usize, String)> {
     }
 }
 
-fn markdown_heading(line: &str) -> Option<(usize, String)> {
+fn markdown_heading(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len().saturating_sub(trimmed.len());
     if indent > 3 {
@@ -231,10 +277,10 @@ fn markdown_heading(line: &str) -> Option<(usize, String)> {
     if text.is_empty() {
         return None;
     }
-    Some((depth, text.to_owned()))
+    Some((depth, text))
 }
 
-fn typst_heading(line: &str) -> Option<(usize, String)> {
+fn typst_heading(line: &str) -> Option<(usize, &str)> {
     if line.starts_with([' ', '\t']) {
         return None;
     }
@@ -250,7 +296,7 @@ fn typst_heading(line: &str) -> Option<(usize, String)> {
     if text.is_empty() {
         return None;
     }
-    Some((depth, text.to_owned()))
+    Some((depth, text))
 }
 
 fn starts_with_space(text: &str) -> bool {
@@ -274,7 +320,11 @@ fn strip_closing_hashes(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    use crate::test_context;
 
     #[test]
     fn a_heading_setting_drops_its_marker() {
@@ -338,6 +388,15 @@ mod tests {
     fn whole_file_content_ignores_blank_lines() {
         assert_eq!(presence(" \n\t\n", Kind::Plain, None), State::Empty);
         assert_eq!(presence("x\n", Kind::Plain, None), State::Content);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_read_is_a_problem() {
+        let directory = test_context::temp_dir();
+        assert_eq!(read(&directory, None), State::Problem(Problem::Unreadable));
+        let path = directory.join("note.txt");
+        fs::write(&path, [0xff, 0xfe]).expect("note");
+        assert_eq!(read(&path, None), State::Problem(Problem::Unreadable));
     }
 
     #[test]
