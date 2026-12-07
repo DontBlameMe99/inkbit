@@ -1,13 +1,13 @@
 # Inkbit
 
-Inkbit is a Noctalia plugin scaffold that renders a configurable text label in
-the bar. Replace the text setting with your own widget behavior.
+Inkbit is a Noctalia plugin that renders an indicator in the bar when a note
+contains content.
 
 ## Plugin
 
-| Field | Value |
-| --- | --- |
-| ID | `dontblameme/inkbit` |
+| Field   | Value                |
+| ------- | -------------------- |
+| ID      | `dontblameme/inkbit` |
 | Entries | Bar widget: `widget` |
 
 ## Requirements
@@ -22,13 +22,15 @@ text. Edit the text in Settings → Plugins → Inkbit.
 
 ## Settings
 
-| Setting | What it does |
-| --- | --- |
-| Text | Text shown in the bar. Defaults to `Inkbit`. |
+| Setting | What it does                                |
+| ------- | ------------------------------------------- |
+| File    | The file to watch.                          |
+| Heading | The optional heading which will be watched. |
 
 ## Usage
 
-Set the widget text and add the widget to a bar. The plugin redraws when the
-text changes and stays idle otherwise.
+Set the widget file and add the widget to a bar.
 
-Inkbit is licensed under GPL-3.0-or-later, matching noctalia-rs.
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
