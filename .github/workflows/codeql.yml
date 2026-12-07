@@ -15,6 +15,9 @@ on:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - ".github/workflows/codeql.yml"
+  # The paths filter above skips PRs that touch nothing CodeQL analyzes, but
+  # the main ruleset still wants results. Dispatch a run for those branches.
+  workflow_dispatch:
   schedule:
     - cron: "17 3 * * 1"
 
