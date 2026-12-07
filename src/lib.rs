@@ -1,10 +1,11 @@
 mod emit;
+mod note;
 mod sync;
-mod translations;
-pub mod widget;
-
 #[cfg(test)]
 mod test_context;
+mod translations;
+mod watch;
+pub mod widget;
 
 use std::process::ExitCode;
 

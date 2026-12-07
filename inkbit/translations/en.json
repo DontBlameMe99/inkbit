@@ -1,8 +1,55 @@
 {
   "settings": {
-    "text": {
-      "description": "Text shown in the bar.",
-      "label": "Text"
+    "color": {
+      "error": "Error",
+      "on_surface": "Text",
+      "on_surface_variant": "Muted text",
+      "primary": "Primary",
+      "secondary": "Secondary",
+      "tertiary": "Tertiary"
+    },
+    "content_color": {
+      "description": "Glyph color while the note has text.",
+      "label": "Content color"
+    },
+    "empty_color": {
+      "description": "Glyph color while the note is empty.",
+      "label": "Empty color"
+    },
+    "error_color": {
+      "description": "Glyph color when the file or heading is missing.",
+      "label": "Error color"
+    },
+    "glyph": {
+      "description": "Glyph shown in the bar. Its color says whether the note has content.",
+      "label": "Icon"
+    },
+    "heading": {
+      "description": "Watch only this heading. Leave empty for the whole file. Markdown and Typst only.",
+      "label": "Heading"
+    },
+    "hide_when_empty": {
+      "description": "Hide the icon instead of showing it in the muted gray.",
+      "label": "Hide when empty"
+    },
+    "open_command": {
+      "description": "Command run on click, with the note path appended. Separate arguments with spaces. Defaults to xdg-open.",
+      "label": "Open command"
+    },
+    "path": {
+      "description": "File to watch. Any file works.",
+      "label": "Note"
     }
+  },
+  "tooltip": {
+    "click": "Click",
+    "content": "Has content",
+    "empty": "Empty",
+    "heading": "Heading",
+    "missing_file": "File not found",
+    "missing_heading": "Heading not found",
+    "not_absolute": "Path must be absolute",
+    "open": "Open note",
+    "unreadable": "Cannot read file"
   }
 }

@@ -10,6 +10,13 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # The parity harness is a separate crate in this repository, not on
+    # crates.io, so it is built from the pinned source.
+    noctalia-rs = {
+      url = "github:lumi673/noctalia-rs";
+      flake = false;
+    };
   };
 
   outputs = {
@@ -19,7 +26,7 @@
     flake-utils,
     rust-overlay,
     ...
-  }:
+  } @ inputs:
     flake-utils.lib.eachDefaultSystem (
       system: let
         pkgs = import nixpkgs {
@@ -79,9 +86,19 @@
             '';
           }
         );
+
+        harness = craneLib.buildPackage {
+          pname = "noctalia-harness";
+          version = "0.4.0";
+          src = inputs.noctalia-rs + "/harness";
+          cargoLock = inputs.noctalia-rs + "/harness/Cargo.lock";
+          doCheck = false;
+          strictDeps = true;
+        };
       in {
         formatter = pkgs.alejandra;
         packages.default = plugin;
+        packages.harness = harness;
 
         checks = {
           build = plugin;
@@ -113,6 +130,7 @@
 
           packages = with pkgs; [
             rustToolchain
+            harness
             bacon
             cargo-audit
             cargo-deny

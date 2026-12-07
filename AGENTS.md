@@ -100,9 +100,14 @@ fresh private shell, so never use the user's running session to check your work.
 
 ### Predefined scenarios
 
-- `scenarios/TODO` covers TODO.
+- `scenarios/content.json` covers a heading with text.
+- `scenarios/empty.json` covers an empty heading.
+- `scenarios/missing-heading.json` covers a heading that is not in the note.
+- `scenarios/hidden.json` covers hide when empty.
+- `scenarios/whole-file.json` covers a plain file with no heading.
 
-`cargo test --test parity -- --ignored` runs all of them.
+`cargo test --test parity -- --ignored` runs all of them. The parity test writes
+the note fixtures and replaces `{{note}}` before each run.
 
 ### Custom scenarios
 
