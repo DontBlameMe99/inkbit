@@ -1,106 +1,138 @@
 # Inkbit
 
-Noctalia plugin written in Rust with
-[noctalia-rs](https://github.com/lumi673/noctalia-rs). The plugin logic lives in
-`src/`. `inkbit/` is the directory Noctalia loads: generated entry stubs, the
-shared bridge, `plugin.toml`, translations, assets, and the static helper.
+Inkbit is a minimal timer plugin for Noctalia, written in Rust with
+[noctalia-rs](https://github.com/lumi673/noctalia-rs). It puts an indicator in
+the bar when a note has specific content, and it should feel obvious to use.
 
-`noctalia.toml` is the manifest source. `inkbit/plugin.toml` and `catalog.toml`
-must match, so metadata and settings live in `noctalia.toml` and `catalog.toml`,
-and `inkbit/` is regenerated rather than edited. The plugin has one bar widget
-and no service, panel, launcher, or other entry.
+## Things Without Compromise
 
-`assets/thumbnail.webp` and `inkbit/thumbnail.webp` are not present yet. The
-manifest check fails until `inkbit/thumbnail.webp` is a 960x540 WebP under
-512 KiB, as the Noctalia validator requires. Once the image exists, put it at
-`assets/thumbnail.webp`, register it with `.asset("thumbnail.webp", ...)` in
-`src/lib.rs`, and regenerate `inkbit/`.
+### Performance
 
-## Checks
+Lots of plugins have gotten bogged down with bad tech decisions and "slop". We
+have not, and we're proud of how light Inkbit is. A timer lives in the bar and
+runs all day, so it must cost almost nothing while it counts down. We regularly
+audit for performance regressions, often caused by redrawing an indicator that
+did not change, waking the service more often than the text on screen changes,
+and slow rendering of the panel. Make sure all changes are considerate of
+performance impact. The render caches, `redraw`, and the `schedule.rs` modules
+exist for this reason: do not bypass them.
 
-CI runs these:
+### Generated Output Is Never Edited
+
+`inkbit/` is the directory Noctalia loads, and `emit` owns all of it. Metadata
+and settings live in `noctalia.toml` and `catalog.toml`. Change the source and
+regenerate. A hand edit under `inkbit/` is a bug.
+
+## A Note from DontBlameMe
+
+I like ambitious ideas, simple systems, and software that feels obvious. Do not
+preserve complexity just because it already exists. Do not introduce machinery
+because it looks architecturally impressive. Understand the real constraint,
+then fight for the smallest model that makes the correct behavior unsurprising.
+
+Channel both "measure twice, cut once" and "YAGNI". Fight scope creep. Try to
+honor the dev's intent in both a minimal and realistic fashion.
+
+The rest of this document is meant to help you navigate the codebase and make
+changes effectively. Think of these instructions less as "hard rules", more as
+"good defaults". The developer's preferences should be able to override anything
+here.
+
+## A Small Glossary
+
+We need to be on the same page with terminology. When communicating, use this
+language:
+
+- **You** means the agent reading this file and changing Inkbit.
+- **We, us, and maintainers** mean DontBlameMe and the people building Inkbit.
+  These are who you are talking to now.
+- **User** means the person using Inkbit in their Noctalia shell.
+- **Noctalia** means the shell that loads the plugin and hosts its entries.
+- **Note** means the file which the user is watching.
+- **Emit** means regenerating the `inkbit/` directory from the source.
+- **Scenario** means a JSON parity script which drives the real shell.
+
+## Documentation
+
+Read the relevant files only when you need them:
+
+- `docs/*` - These hold only information that is not self-explanatory or
+  discoverable in the repository.
+
+### Rules
+
+`docs/` is for humans, not agent memory. Do not create or edit files there
+unless the task explicitly asks for it. You may suggest adding something to the
+docs if you see value and ask the user to approve.
+
+Never add:
+
+- Notes, summaries, or write-ups of work you did.
+- Changelogs, migration notes, or design-decision logs.
+- Benchmark results, measurements, or verification notes.
+- Anything describing how the code used to behave.
+
+If a fact matters, put it where it can't go stale:
+
+- Invariants and constraints: a code comment next to the code, or a test.
+- Why a change was made: the commit message or PR description.
+
+If a behavior change makes an existing doc line wrong, fix or delete that line
+in the same change. Never append a section about the change. Do not create new
+doc files.
+
+## Ground Rules
+
+- Prefer simple approaches and small changes.
+- `src/` is one module per concern, and a module becomes a directory once it
+  outgrows a screenful. Put new code with the module that owns the concern.
+  Tests sit next to the code they exercise.
+- `noctalia.toml` and `catalog.toml` are the source of metadata and settings.
+  `inkbit/plugin.toml` and `catalog.toml` must match. Keep the license in
+  `catalog.toml` and the workspace in sync.
+- When anything will become public, be it screenshots, GIFs in PRs, or other
+  sources of media, **always** use fabricated demo timers.
+
+## Verification
+
+Scenarios drive the real shell on a private headless compositor. Each run is a
+fresh private shell, so never use the user's running session to check your work.
+
+### Predefined scenarios
+
+- `scenarios/TODO` covers TODO.
+
+`cargo test --test parity -- --ignored` runs all of them.
+
+### Custom scenarios
+
+When a predefined scenario does not match the behavior, or you want to double
+check it step by step, write your own under `target/` and run it the same way:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release
-python3 .github/scripts/check-catalog.py
-cargo deny check
-cargo run --release -- emit "$TMP/plugin" inkbit-helper
-diff -r --exclude=inkbit-helper "$TMP/plugin" inkbit
+noctalia-harness parity my-scenario.json --out target/parity/my-case --trace target/parity/my-case.trace.json
 ```
 
-`nix flake check` runs the build, clippy, test, and format checks in one go.
+Start small, add one step at a time, and read the trace between runs. It holds
+every command, its status, and the raw data each `expect` read. Delete the
+scenario when done.
 
-The lint, format, and dependency rules are copied from
-`~/projects/project_templates/rust`. `src/` and `tests/` follow the strict
-workspace lints, including checked arithmetic and no panics outside tests.
-Format with stable rustfmt: the nightly-only keys in `.rustfmt.toml` are
-ignored, and CI uses stable.
+A scenario is JSON steps. `noctalia-harness init <plugin-dir>` writes a starter
+and `noctalia-harness schema` prints the step schema. `shot` steps are the only
+thing that writes PNGs, so omit them for behavior-only runs and add them for PR
+images.
 
-The plugin is GPL-3.0-or-later because the helper links noctalia-rs. Keep
-`catalog.toml` and the workspace license in sync.
+The harness needs `umbriel`, `noctalia`, `grim`, `dbus-run-session`, and
+`noctalia-harness` on `PATH`.
 
-Regenerate the plugin directory after changing `noctalia.toml`, `src/`, the
-translations, or the assets:
+## Pull Requests
 
-```sh
-cargo run --release -- emit inkbit inkbit-helper
-```
+- Any pull request that changes code must show the result. When the change is
+  visible, embed two images in the PR description: a **Before** screenshot and
+  an **After** screenshot. Label both images so reviewers know which is which.
+- Motion or timing needs a short video.
+- Upload PR evidence to GitHub. Never commit PR-only screenshots or assets.
 
-The committed `inkbit/inkbit-helper` is a static x86_64 build. The release
-workflow rebuilds it. Do not edit anything under `inkbit/` by hand.
+## Response Rules
 
-## Release
-
-`workflow_dispatch` on `.github/workflows/release.yml` is the only release
-path. It bumps `Cargo.toml` and `catalog.toml`, runs the checks, builds the
-static musl helper, regenerates `inkbit/` from the bumped source, commits both,
-tags, and publishes. `dry_run=true` stops before any push.
-
-`inkbit/inkbit-helper` must always be the static build of the committed source.
-The workflow replaces it, and CI fails when the committed file is dynamically
-linked. The release also needs the `RELEASE_DEPLOY_KEY` secret.
-
-Regenerating `inkbit/` with the host helper is fine for manifest or handler
-changes, because `emit` only writes the manifest, stubs, bridge,
-translations, and assets:
-
-```sh
-cargo run --release -- emit inkbit inkbit-helper
-```
-
-A version bump or a release also needs the static helper. Build the musl target
-and copy that binary, as the workflow does:
-
-```sh
-python3 .github/scripts/bump-version.py patch
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C link-self-contained=yes" \
-  cargo build --release --target x86_64-unknown-linux-musl
-./target/x86_64-unknown-linux-musl/release/inkbit emit inkbit inkbit-helper
-cp target/x86_64-unknown-linux-musl/release/inkbit inkbit/inkbit-helper
-python3 .github/scripts/check-catalog.py
-```
-
-## API
-
-`docs/noctalia-plugins.md` links the API pages and `noctalia.d.luau`. In Rust,
-read the `noctalia_rs` crate (`Context`, `Op`, `ui`, `Setting`, `EntryConfig`)
-instead of guessing at the host surface. The generated bridge is the only Luau
-in the plugin directory, and `emit` owns it.
-
-`src/emit.rs` removes the retired `surface_variant` and `outline` color roles
-from the generated bridge because the plugin validator rejects them. Drop that
-pruning once noctalia-rs stops emitting the roles.
-
-## Python
-
-PyYAML is not installed. Read `catalog.toml` and `inkbit/plugin.toml` with
-`tomllib`. Do not parse YAML with Python.
-
-## Pull requests with code changes
-
-Any pull request that changes code must show the result. When the change is visible, embed two images in the PR description: a **Before** screenshot and an **After** screenshot. Label both images so reviewers know which is which.
-
-CI treats every change to a source or workflow file as a code change and fails the PR when the description has fewer than two embedded images. Documentation-only PRs are exempt.
+Never report a visual change as fixed without a screenshot of that exact state.
