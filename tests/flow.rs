@@ -212,3 +212,21 @@ fn a_note_write_ticks_the_host() {
     assert_eq!(tick["op"], json!("state_set"));
     assert_eq!(tick["key"], json!("inkbit.state"));
 }
+
+#[test]
+fn lifecycle_events_redraw_an_unchanged_note() {
+    let root = scratch("lifecycle");
+    let path = note(&root, "hello\n");
+    let mut helper = Helper::start(&root);
+    helper.configure(&path, false);
+
+    let redraws =
+        |ops: &[Value]| ops.iter().any(|op| op["op"] == json!("bar_render"));
+    assert!(redraws(&helper.call("render", json!({}))));
+    for event in ["enable", "outputs_changed", "refresh"] {
+        assert!(
+            redraws(&helper.call(event, json!({}))),
+            "{event} should redraw the glyph"
+        );
+    }
+}

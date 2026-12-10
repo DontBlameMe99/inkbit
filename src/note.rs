@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::env::var_os;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
@@ -115,7 +116,7 @@ pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     }
     if trimmed == "~" || trimmed.starts_with("~/") {
         let rest = trimmed.strip_prefix("~/").unwrap_or("");
-        return var_os("HOME").map_or(
+        return usable_home(var_os("HOME")).map_or(
             TargetRef::NotAbsolute(trimmed),
             |home| {
                 TargetRef::Owned(if trimmed == "~" {
@@ -132,6 +133,12 @@ pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     } else {
         TargetRef::NotAbsolute(trimmed)
     }
+}
+
+/// A `HOME` that is unset, empty, or relative cannot anchor an absolute
+/// path, so `~` stays unresolved instead of producing a relative one.
+fn usable_home(home: Option<OsString>) -> Option<OsString> {
+    home.filter(|value| Path::new(value).is_absolute())
 }
 
 /// Identity of a file's contents for the scan cache. A write changes the
@@ -217,7 +224,14 @@ fn cache_store(
 /// without opening or scanning it. The scan itself reads large chunks and
 /// stops as soon as the answer cannot change any more.
 pub fn read(path: &Path, section: Option<&str>) -> State {
-    let kind = Kind::of(path);
+    read_with_kind(path, Kind::of(path), section)
+}
+
+/// Reads `path`, treating it as `kind` instead of sniffing the extension.
+/// The watcher canonicalizes symlinks, so it passes the kind of the
+/// configured path to parse what the user picked.
+#[must_use]
+pub fn read_with_kind(path: &Path, kind: Kind, section: Option<&str>) -> State {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let fingerprint = Fingerprint::from_metadata(&metadata);
@@ -393,11 +407,20 @@ pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
 
 /// One pass over a note's lines, answering as soon as the state can no longer
 /// change.
+struct Fence {
+    marker: u8,
+    len: usize,
+}
+
+type FenceRun<'a> = (u8, usize, &'a str);
+type FenceRunAscii<'a> = (u8, usize, &'a [u8]);
+
 struct Scan<'a> {
     kind: Kind,
     name: Option<&'a str>,
     level: Option<usize>,
-    fence: bool,
+    fence: Option<Fence>,
+    first: bool,
 }
 
 /// What the first byte of a line decides, if anything.
@@ -412,23 +435,27 @@ impl<'a> Scan<'a> {
             kind,
             name: section.map(str::trim).filter(|value| !value.is_empty()),
             level: None,
-            fence: false,
+            fence: None,
+            first: true,
         }
     }
 
     /// The state, when `line` settles it.
-    fn line(&mut self, line: &str) -> Option<State> {
+    fn line(&mut self, mut line: &str) -> Option<State> {
+        if self.first {
+            self.first = false;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
         if self.name.is_none() {
             return (!line.trim().is_empty()).then_some(State::Content);
         }
         if !self.kind.markup() {
             return Some(State::Problem(Problem::MissingHeading));
         }
-        if is_fence(line) {
-            self.fence = !self.fence;
+        if self.fence_line(line) {
             return None;
         }
-        if !self.fence
+        if self.fence.is_none()
             && let Some((depth, title)) = parse_heading(line, self.kind)
         {
             return self.heading(depth, title);
@@ -461,7 +488,11 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn line_ascii(&mut self, line: &[u8]) -> Option<State> {
+    fn line_ascii(&mut self, mut line: &[u8]) -> Option<State> {
+        if self.first {
+            self.first = false;
+            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        }
         if self.name.is_none() {
             return match line.first() {
                 Some(byte) if !is_ascii_ws(*byte) => Some(State::Content),
@@ -481,11 +512,10 @@ impl<'a> Scan<'a> {
         if let FirstByte::Settled(state) = self.first_byte_decides(line) {
             return state;
         }
-        if is_fence_ascii(line) {
-            self.fence = !self.fence;
+        if self.fence_line_ascii(line) {
             return None;
         }
-        if !self.fence
+        if self.fence.is_none()
             && let Some((depth, title)) = parse_heading_ascii(line, self.kind)
         {
             let text = from_utf8(title).ok()?;
@@ -495,6 +525,67 @@ impl<'a> Scan<'a> {
             return Some(State::Content);
         }
         None
+    }
+
+    /// Updates fence state for a `str` line. Returns whether the line is a
+    /// fence delimiter, including one that opens or closes a fence.
+    fn fence_line(&mut self, line: &str) -> bool {
+        let Some(run) = fence_run(line) else {
+            return false;
+        };
+        match self.fence.take() {
+            Some(open) => self.close_fence(open, run),
+            None => self.open_fence(run),
+        }
+    }
+
+    fn fence_line_ascii(&mut self, line: &[u8]) -> bool {
+        let Some(run) = fence_run_ascii(line) else {
+            return false;
+        };
+        match self.fence.take() {
+            Some(open) => self.close_fence_ascii(open, run),
+            None => self.open_fence_ascii(run),
+        }
+    }
+
+    fn close_fence(&mut self, open: Fence, run: FenceRun<'_>) -> bool {
+        let (marker, len, rest) = run;
+        let closes =
+            open.marker == marker && len >= open.len && rest.trim().is_empty();
+        self.fence = (!closes).then_some(open);
+        closes
+    }
+
+    fn open_fence(&mut self, run: FenceRun<'_>) -> bool {
+        let (marker, len, rest) = run;
+        if marker == b'`' && rest.contains('`') {
+            return false;
+        }
+        self.fence = Some(Fence { marker, len });
+        true
+    }
+
+    fn close_fence_ascii(
+        &mut self,
+        open: Fence,
+        run: FenceRunAscii<'_>,
+    ) -> bool {
+        let (marker, len, rest) = run;
+        let closes = open.marker == marker
+            && len >= open.len
+            && rest.iter().all(|byte| is_ascii_ws(*byte));
+        self.fence = (!closes).then_some(open);
+        closes
+    }
+
+    fn open_fence_ascii(&mut self, run: FenceRunAscii<'_>) -> bool {
+        let (marker, len, rest) = run;
+        if marker == b'`' && rest.contains(&b'`') {
+            return false;
+        }
+        self.fence = Some(Fence { marker, len });
+        true
     }
 
     /// The settled state when the first byte alone decides this line.
@@ -541,12 +632,26 @@ impl<'a> Scan<'a> {
 }
 
 fn same_heading(found: &str, wanted: &str) -> bool {
-    let heading = found.trim();
-    let target = wanted.trim();
-    if heading.is_ascii() && target.is_ascii() {
-        return heading.eq_ignore_ascii_case(target);
+    fold(found) == fold(wanted)
+}
+
+/// Case folding for matching, with whitespace runs collapsed. Lowercasing
+/// alone misses pairs like `STRASSE` and `Straße`, or a Greek final sigma.
+fn fold(text: &str) -> String {
+    let mut folded = String::new();
+    for word in text.split_whitespace() {
+        if !folded.is_empty() {
+            folded.push(' ');
+        }
+        for ch in word.chars() {
+            match ch {
+                'ß' | 'ẞ' => folded.push_str("ss"),
+                'ς' => folded.push('σ'),
+                _ => folded.extend(ch.to_lowercase()),
+            }
+        }
     }
-    heading.to_lowercase() == target.to_lowercase()
+    folded
 }
 
 /// Turns a heading setting into the text to match. A Markdown or Typst marker
@@ -556,14 +661,22 @@ pub fn normalized_section(raw: &str) -> Option<&str> {
     if trimmed.is_empty() {
         return None;
     }
+    if trimmed.chars().all(|value| value == '#' || value == '=') {
+        return None;
+    }
     let after = trimmed.trim_start_matches(['#', '=']);
-    let text = if after.len() < trimmed.len() && after.starts_with([' ', '\t'])
-    {
-        after.trim()
+    let dropped = after.len() < trimmed.len() && after.starts_with([' ', '\t']);
+    let text = if dropped { after.trim() } else { trimmed };
+    let stripped = if dropped && trimmed.starts_with('#') {
+        strip_closing_hashes(text)
     } else {
-        trimmed
+        text
     };
-    Some(text)
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped)
+    }
 }
 
 const fn is_ascii_ws(byte: u8) -> bool {
@@ -594,14 +707,30 @@ fn trim_ascii(line: &[u8]) -> &[u8] {
     trim_ascii_end(trim_ascii_start(line))
 }
 
-fn is_fence(line: &str) -> bool {
+fn fence_run(line: &str) -> Option<FenceRun<'_>> {
     let trimmed = line.trim_start();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+    let marker = *trimmed.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|byte| *byte == marker).count();
+    if len < 3 {
+        return None;
+    }
+    Some((marker, len, trimmed.get(len..)?))
 }
 
-fn is_fence_ascii(line: &[u8]) -> bool {
+fn fence_run_ascii(line: &[u8]) -> Option<FenceRunAscii<'_>> {
     let trimmed = trim_ascii_start(line);
-    trimmed.starts_with(b"```") || trimmed.starts_with(b"~~~")
+    let marker = *trimmed.first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let len = trimmed.iter().take_while(|byte| **byte == marker).count();
+    if len < 3 {
+        return None;
+    }
+    Some((marker, len, trimmed.get(len..)?))
 }
 
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
@@ -622,10 +751,13 @@ fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
         Kind::Plain => return None,
     };
     let depth = trimmed.bytes().take_while(|byte| *byte == marker).count();
-    if !(1..=6).contains(&depth) {
+    if depth == 0 || (matches!(kind, Kind::Markdown) && depth > 6) {
         return None;
     }
     let after = trimmed.get(depth..)?;
+    if after.is_empty() {
+        return Some((depth, ""));
+    }
     if !after.starts_with([' ', '\t']) {
         return None;
     }
@@ -634,7 +766,7 @@ fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
     } else {
         after.trim()
     };
-    (!text.is_empty()).then_some((depth, text))
+    Some((depth, text))
 }
 
 fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
@@ -655,10 +787,13 @@ fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
         Kind::Plain => return None,
     };
     let depth = trimmed.iter().take_while(|byte| **byte == marker).count();
-    if !(1..=6).contains(&depth) {
+    if depth == 0 || (matches!(kind, Kind::Markdown) && depth > 6) {
         return None;
     }
     let after = trimmed.get(depth..)?;
+    if after.is_empty() {
+        return Some((depth, b"".as_slice()));
+    }
     if !matches!(after.first(), Some(b' ' | b'\t')) {
         return None;
     }
@@ -667,7 +802,7 @@ fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
     } else {
         trim_ascii(after)
     };
-    (!text.is_empty()).then_some((depth, text))
+    Some((depth, text))
 }
 
 fn strip_closing_hashes_ascii(text: &[u8]) -> &[u8] {
@@ -776,6 +911,97 @@ mod tests {
         );
         assert!(matches!(resolve("/tmp/note.md"), Target::Path(_)));
     }
+
+    #[test]
+    fn a_bom_does_not_hide_the_first_heading() {
+        assert_eq!(
+            presence("\u{feff}## Todo\nx\n", Kind::Markdown, Some("Todo")),
+            State::Content
+        );
+        assert_eq!(presence("\u{feff}\n", Kind::Plain, None), State::Empty);
+        let directory = test_context::temp_dir();
+        let path = directory.join("note.md");
+        fs::write(&path, b"\xef\xbb\xbf## Todo\nx\n").expect("note");
+        assert_eq!(read(&path, Some("Todo")), State::Content);
+    }
+
+    #[test]
+    fn an_empty_heading_ends_a_section() {
+        assert_eq!(
+            presence("## Todo\n#\n", Kind::Markdown, Some("Todo")),
+            State::Empty
+        );
+        assert_eq!(
+            presence("## Todo\n# ##\nx\n", Kind::Markdown, Some("Todo")),
+            State::Empty
+        );
+    }
+
+    #[test]
+    fn fences_close_only_on_the_same_marker() {
+        assert_eq!(
+            presence(
+                "````\n```\n## Todo\n````\nx\n",
+                Kind::Markdown,
+                Some("Todo")
+            ),
+            State::Problem(Problem::MissingHeading)
+        );
+        assert_eq!(
+            presence("```\n~~~\n## Todo\nx\n", Kind::Markdown, Some("Todo")),
+            State::Problem(Problem::MissingHeading)
+        );
+        assert_eq!(
+            presence(
+                "```\n```rust\n## Todo\nx\n",
+                Kind::Markdown,
+                Some("Todo")
+            ),
+            State::Problem(Problem::MissingHeading)
+        );
+        assert_eq!(
+            presence("```x```\n## Todo\nx\n", Kind::Markdown, Some("Todo")),
+            State::Content
+        );
+    }
+
+    #[test]
+    fn a_heading_setting_drops_closing_hashes_and_bare_markers() {
+        assert_eq!(normalized_section("## Todo ##"), Some("Todo"));
+        assert_eq!(normalized_section("##"), None);
+        assert_eq!(normalized_section("="), None);
+    }
+
+    #[test]
+    fn matching_folds_case_and_space() {
+        assert_eq!(
+            presence("## Todo  List\nx\n", Kind::Markdown, Some("Todo List")),
+            State::Content
+        );
+        assert_eq!(
+            presence("## Straße\nx\n", Kind::Markdown, Some("STRASSE")),
+            State::Content
+        );
+    }
+
+    #[test]
+    fn typst_headings_have_no_level_cap() {
+        assert_eq!(
+            presence("======= Todo\nx\n", Kind::Typst, Some("Todo")),
+            State::Content
+        );
+    }
+
+    #[test]
+    fn resolve_needs_an_absolute_home() {
+        assert_eq!(usable_home(Some(OsString::from(""))), None);
+        assert_eq!(usable_home(Some(OsString::from("relative"))), None);
+        assert_eq!(usable_home(None), None);
+        assert_eq!(
+            usable_home(Some(OsString::from("/home/test"))),
+            Some(OsString::from("/home/test"))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -879,14 +1105,33 @@ mod prop_tests {
             let settled = (!lines.is_empty()).then_some(0);
             return (State::Problem(Problem::MissingHeading), settled);
         }
-        let mut fence = false;
+        let mut fence: Option<Fence> = None;
         let mut target: Option<usize> = None;
         for (index, line) in lines.iter().enumerate() {
-            if is_fence(line) {
-                fence = !fence;
-                continue;
+            if let Some((marker, len, rest)) = fence_run(line) {
+                let consumed = match fence.take() {
+                    Some(open)
+                        if open.marker == marker
+                            && len >= open.len
+                            && rest.trim().is_empty() =>
+                    {
+                        true
+                    }
+                    Some(open) => {
+                        fence = Some(open);
+                        false
+                    }
+                    None if !(marker == b'`' && rest.contains('`')) => {
+                        fence = Some(Fence { marker, len });
+                        true
+                    }
+                    None => false,
+                };
+                if consumed {
+                    continue;
+                }
             }
-            let heading = if fence {
+            let heading = if fence.is_some() {
                 None
             } else {
                 parse_heading(line, kind)

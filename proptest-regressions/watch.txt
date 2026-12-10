@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc bedc7cf544ed2757047f35245342682e985d12201f02d2d47fc237569860502d # shrinks to case = (0, [], 1, 0)
+cc 791926d7035f12f675ddfa7ac06b3deda14950fa6222c97d0e88cef6def36fa5 # shrinks to section = None

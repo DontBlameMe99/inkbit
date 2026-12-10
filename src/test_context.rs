@@ -20,7 +20,8 @@ pub fn temp_dir() -> PathBuf {
     let index = NEXT.fetch_add(1, Ordering::Relaxed);
     let path =
         env::temp_dir().join(format!("inkbit-test-{}-{index}", process::id()));
-    let _ = fs::create_dir_all(&path);
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).expect("temp dir");
     path
 }
 

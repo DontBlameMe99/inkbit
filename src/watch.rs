@@ -6,16 +6,18 @@
 //! The host delivers that tick back as a render, so every bar op still comes
 //! out of the normal request path and nothing polls.
 
+use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::lock;
-use crate::note::{self, State};
+use crate::note::{self, Kind, State};
 use noctalia_rs::Op;
 use notify::{
     Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
@@ -29,14 +31,20 @@ pub const STATE_KEY: &str = "inkbit.state";
 
 /// How long the note gets to settle after a write before it is read.
 const DEBOUNCE: Duration = Duration::from_millis(25);
+/// The longest a settle waits before publishing an intermediate state, so a
+/// writer that never pauses cannot starve the display.
+const SETTLE_MAX: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 struct Watching {
-    /// The configured path, so an unchanged one is not resolved again, even if
-    /// it now resolves somewhere else.
+    /// The configured path. Resolution is redone on every configure, so a
+    /// repointed symlink or a replaced parent directory is picked up.
     source: PathBuf,
     path: PathBuf,
+    kind: Kind,
     section: Option<String>,
+    parent_id: Option<(u64, u64)>,
+    target_id: Option<(u64, u64)>,
 }
 
 static WATCHING: Mutex<Option<Watching>> = Mutex::new(None);
@@ -56,25 +64,71 @@ fn bump() {
 }
 /// Points the watcher at `path`. Returns false when watching failed and the
 /// widget will only refresh on its own events.
+///
+/// Repointing a symlink that lives in another directory generates no event
+/// on the resolved parent watch, so it is picked up at the next render that
+/// reaches `configure`: a forced or generation-changed one.
 pub fn configure(path: &Path, section: Option<&str>) -> bool {
+    let canonical = path.canonicalize().ok();
+    // With no canonical path the symlink target itself is the intended
+    // path, so a later creation lands on a watched parent.
+    let intended = if canonical.is_none() {
+        intended_target(path)
+    } else {
+        None
+    };
+    let resolved = canonical
+        .clone()
+        .or_else(|| intended.clone())
+        .unwrap_or_else(|| path.to_path_buf());
+    let parent = resolved
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+    let parent_id = identity(&parent);
+
     let mut watching = lock(&WATCHING);
-    if let Some(current) =
-        watching.as_mut().filter(|current| current.source == path)
-    {
-        if current.section.as_deref() != section {
-            current.section = section.map(str::to_owned);
-            bump();
+    let unchanged = watching.as_ref().is_some_and(|current| {
+        current.source == path
+            && current.path == resolved
+            && current.parent_id == parent_id
+    });
+    if unchanged {
+        if let Some(current) = watching.as_mut() {
+            if current.section.as_deref() != section {
+                current.section = section.map(str::to_owned);
+                bump();
+            }
+            current.target_id = identity(&resolved);
+        }
+        return true;
+    }
+    // The target is gone. Keeping the current watch is only right when the
+    // symlink still points at the current target and its parent directory
+    // is still the same inode. A repointed link or a replaced parent falls
+    // through and rewatches the intended path instead of parking forever.
+    let reuse = canonical.is_none()
+        && watching.as_ref().is_some_and(|current| {
+            current.source == path
+                && intended.as_deref() == Some(current.path.as_path())
+                && identity(
+                    current.path.parent().unwrap_or_else(|| Path::new("/")),
+                ) == current.parent_id
+        });
+    if reuse {
+        if let Some(current) = watching.as_mut() {
+            if current.section.as_deref() != section {
+                current.section = section.map(str::to_owned);
+                bump();
+            }
+            // The target is deleted, so its old inode identity is stale.
+            current.target_id = None;
         }
         return true;
     }
     *watching = None;
     drop(watching);
 
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let parent = resolved
-        .parent()
-        .unwrap_or_else(|| Path::new("/"))
-        .to_path_buf();
     bump();
     let Ok(watcher) = start(&parent) else {
         *lock(&WATCHER) = None;
@@ -83,10 +137,46 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
     *lock(&WATCHER) = Some(watcher);
     *lock(&WATCHING) = Some(Watching {
         source: path.to_path_buf(),
-        path: resolved,
+        path: resolved.clone(),
+        kind: Kind::of(path),
         section: section.map(str::to_owned),
+        parent_id,
+        target_id: identity(&resolved),
     });
     true
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+/// The path a symlink at `source` points at, resolved lexically against
+/// the link's parent directory. Used only when the target cannot be
+/// canonicalized yet, so no filesystem access beyond the link itself.
+fn intended_target(source: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(source).ok()?;
+    let joined = if target.is_absolute() {
+        target
+    } else {
+        source.parent()?.join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other @ (Component::Prefix(_)
+            | Component::RootDir
+            | Component::Normal(_)) => {
+                normalized.push(other.as_os_str());
+            }
+        }
+    }
+    Some(normalized)
 }
 /// Stops watching, used when no note is configured and on exit.
 pub fn stop() {
@@ -117,9 +207,9 @@ fn start(parent: &Path) -> notify::Result<RecommendedWatcher> {
     );
     let mut watcher = RecommendedWatcher::new(
         move |event| {
-            if about_the_note(&event) {
+            if let Some(rescan) = about_the_note(&event) {
                 bump();
-                let _ = sender.send(());
+                let _ = sender.send(rescan);
             }
         },
         config,
@@ -130,42 +220,91 @@ fn start(parent: &Path) -> notify::Result<RecommendedWatcher> {
 }
 /// Whether an event means the note has to be read again. A watcher error counts
 /// too: events may have been dropped and the state is no longer trustworthy.
-fn about_the_note(incoming: &notify::Result<Event>) -> bool {
+fn about_the_note(incoming: &notify::Result<Event>) -> Option<bool> {
     let Ok(event) = incoming else {
-        return true;
+        return Some(true);
     };
     if matches!(event.kind, EventKind::Access(_)) {
-        return false;
+        return None;
     }
     let watching = lock(&WATCHING);
-    let Some(current) = watching.as_ref() else {
-        return false;
-    };
-    event
-        .paths
-        .iter()
-        .any(|path| same_file(path, &current.path))
+    let current = watching.as_ref()?;
+    if event.need_rescan() || event.paths.is_empty() {
+        return Some(true);
+    }
+    let parent = current.path.parent();
+    let mut hit = false;
+    let mut rescan = false;
+    for path in &event.paths {
+        if parent.is_some_and(|watched| path.as_path() == watched) {
+            hit = true;
+            rescan = true;
+        } else if same_file(path, &current.path, current.target_id)
+            || same_file(path, &current.source, None)
+        {
+            hit = true;
+        }
+    }
+    hit.then_some(rescan)
 }
 
 /// Reads once the writes have stopped, so a save that arrives as several events
 /// costs one read and publishes one tick.
-fn settle(receiver: &Receiver<()>) {
-    while receiver.recv().is_ok() {
-        while receiver.recv_timeout(DEBOUNCE).is_ok() {}
+fn settle(receiver: &Receiver<bool>) {
+    while let Ok(first) = receiver.recv() {
+        let rescan = drain(receiver, first);
         let watching = lock(&WATCHING).clone();
         let Some(target) = watching else {
             continue;
         };
-        let state = note::read(&target.path, target.section.as_deref());
-        if remember(state) {
+        let sampled = generation();
+        let resolved = target
+            .source
+            .canonicalize()
+            .unwrap_or_else(|_| target.path.clone());
+        let parent_id = resolved.parent().and_then(identity);
+        let moved = resolved != target.path || parent_id != target.parent_id;
+        let state = note::read_with_kind(
+            &resolved,
+            target.kind,
+            target.section.as_deref(),
+        );
+        // A newer event, reconfigure, or stop landed during the read. The
+        // read may be stale, and the queued event settles it again.
+        if generation() != sampled {
+            continue;
+        }
+        let changed = remember(state);
+        if changed || rescan || moved {
             emit(&Op::state(STATE_KEY, json!({ "tick": generation() })));
         }
     }
 }
 
-fn same_file(path: &Path, target: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| Some(name) == target.file_name())
+fn drain(receiver: &Receiver<bool>, first: bool) -> bool {
+    let mut rescan = first;
+    let started = Instant::now();
+    loop {
+        let wait = DEBOUNCE.min(SETTLE_MAX.saturating_sub(started.elapsed()));
+        if wait.is_zero() {
+            return rescan;
+        }
+        match receiver.recv_timeout(wait) {
+            Ok(flag) => rescan |= flag,
+            Err(_) => return rescan,
+        }
+    }
+}
+
+fn same_file(
+    path: &Path,
+    target: &Path,
+    target_id: Option<(u64, u64)>,
+) -> bool {
+    let by_name = path
+        .file_name()
+        .is_some_and(|name| Some(name) == target.file_name());
+    by_name || target_id.is_some_and(|id| identity(path) == Some(id))
 }
 
 fn emit(op: &Op) {
@@ -205,6 +344,207 @@ mod tests {
 
         let reached = (0..100).any(|_| {
             if seen() == Some(State::Content) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_repointed_symlink_is_noticed() {
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let first = directory.join("real1.md");
+        fs::write(&first, "text").expect("first target");
+        let second = directory.join("real2.md");
+        fs::write(&second, "").expect("second target");
+        let link = directory.join("link.md");
+        symlink(&first, &link).expect("symlink");
+        assert!(configure(&link, None));
+        let _ = remember(State::Content);
+
+        fs::remove_file(&link).expect("unlink");
+        symlink(&second, &link).expect("repoint");
+
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_write_through_a_hardlink_is_noticed() {
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let path = directory.join("note.md");
+        fs::write(&path, "text").expect("note");
+        assert!(configure(&path, None));
+        let _ = remember(State::Content);
+
+        let alias = directory.join("alias.md");
+        fs::hard_link(&path, &alias).expect("hardlink");
+        fs::write(&alias, "").expect("write through alias");
+
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_continuous_writer_cannot_starve_the_tick() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let path = directory.join("note.md");
+        fs::write(&path, "").expect("empty note");
+        assert!(configure(&path, None));
+        let _ = remember(State::Empty);
+
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let thread_stop = Arc::clone(&stop_writer);
+            thread::spawn(move || {
+                while !thread_stop.load(AtomicOrdering::Relaxed) {
+                    let _ = fs::write(&path, "text");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Content) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop_writer.store(true, AtomicOrdering::Relaxed);
+        let _ = writer.join();
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_recreated_cross_directory_target_is_noticed() {
+        use crate::note::Problem;
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let link_dir = directory.join("links");
+        let target_dir = directory.join("targets");
+        fs::create_dir_all(&link_dir).expect("link dir");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        let target = target_dir.join("real.md");
+        fs::write(&target, "text").expect("target");
+        let link = link_dir.join("link.md");
+        symlink(&target, &link).expect("symlink");
+        assert!(configure(&link, None));
+        let _ = remember(State::Content);
+
+        fs::remove_file(&target).expect("delete target");
+        let deleted = (0..100).any(|_| {
+            if seen() == Some(State::Problem(Problem::MissingFile)) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        assert!(deleted, "settle should notice the deletion");
+
+        // The render after the delete tick reaches configure with the
+        // target still gone. It must keep watching the target directory.
+        assert!(configure(&link, None));
+
+        fs::write(&target, "").expect("recreate target");
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_repoint_to_a_missing_target_rewatches_the_new_directory() {
+        use crate::note::Problem;
+
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let link_dir = directory.join("links");
+        let first_dir = directory.join("first");
+        let second_dir = directory.join("second");
+        for dir in [&link_dir, &first_dir, &second_dir] {
+            fs::create_dir_all(dir).expect("dirs");
+        }
+        let first = first_dir.join("real.md");
+        fs::write(&first, "text").expect("first target");
+        let link = link_dir.join("link.md");
+        symlink(&first, &link).expect("symlink");
+        assert!(configure(&link, None));
+        let _ = remember(State::Content);
+
+        // Delete the target and repoint the link at a missing file in
+        // another directory before the next configure.
+        fs::remove_file(&first).expect("delete first target");
+        let second = second_dir.join("other.md");
+        fs::remove_file(&link).expect("unlink");
+        symlink(&second, &link).expect("repoint");
+        assert!(configure(&link, None));
+        let _ = remember(State::Problem(Problem::MissingFile));
+
+        fs::write(&second, "").expect("create second target");
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_replaced_target_parent_is_rewatched_after_recreation() {
+        use crate::note::Problem;
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let target_dir = directory.join("targets");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        let target = target_dir.join("note.md");
+        fs::write(&target, "text").expect("target");
+        assert!(configure(&target, None));
+        let _ = remember(State::Content);
+
+        // Replace the parent directory and delete the target inside it
+        // before the next configure.
+        fs::remove_file(&target).expect("delete target");
+        fs::remove_dir(&target_dir).expect("remove parent");
+        fs::create_dir(&target_dir).expect("recreate parent");
+        assert!(configure(&target, None));
+        let _ = remember(State::Problem(Problem::MissingFile));
+
+        fs::write(&target, "").expect("recreate target");
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
@@ -330,11 +670,18 @@ mod prop_tests {
             let (kind, is_access) = kind_of(kind_index);
             let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
             let expected = if error_flag != 0 {
-                true
+                Some(true)
             } else if watching_flag == 0 || is_access {
-                false
+                None
+            } else if paths.is_empty() {
+                Some(true)
+            } else if paths
+                .iter()
+                .any(|path| path.file_name() == Some(OsStr::new("note.md")))
+            {
+                Some(false)
             } else {
-                paths.iter().any(|path| path.file_name() == Some(OsStr::new("note.md")))
+                None
             };
             let incoming = if error_flag != 0 {
                 Err(notify::Error::generic("watch failed"))
