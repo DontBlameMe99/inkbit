@@ -1012,8 +1012,21 @@ mod prop_tests {
         }
     }
 
-    fn write_note(lines: &[String], kind: Kind, tail: &[u8]) -> PathBuf {
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_note(
+        lines: &[String],
+        kind: Kind,
+        tail: &[u8],
+    ) -> (RemoveOnDrop, PathBuf) {
         let directory = test_context::temp_dir();
+        let cleanup = RemoveOnDrop(directory.clone());
         let extension = match kind {
             Kind::Markdown => "md",
             Kind::Typst => "typ",
@@ -1023,7 +1036,7 @@ mod prop_tests {
         let mut bytes = text_of(lines).into_bytes();
         bytes.extend_from_slice(tail);
         fs::write(&path, bytes).expect("note");
-        path
+        (cleanup, path)
     }
 
     proptest! {
@@ -1043,7 +1056,7 @@ mod prop_tests {
             case in (lines_strategy(), kind_strategy(), section_strategy())
         ) {
             let (lines, kind, section) = case;
-            let path = write_note(&lines, kind, b"");
+            let (_cleanup, path) = write_note(&lines, kind, b"");
             let wanted = oracle(&lines, kind, section.as_deref()).0;
             prop_assert_eq!(read(&path, section.as_deref()), wanted);
         }
@@ -1056,7 +1069,7 @@ mod prop_tests {
             let (wanted, settled) = oracle(&lines, kind, section.as_deref());
             let kept_count = settled.map_or(lines.len(), |index| index.saturating_add(1));
             let kept = lines.get(..kept_count).expect("kept lines");
-            let path = write_note(kept, kind, b"\xff\xfe not utf8\n");
+            let (_cleanup, path) = write_note(kept, kind, b"\xff\xfe not utf8\n");
             let expected = if settled.is_some() {
                 wanted
             } else {

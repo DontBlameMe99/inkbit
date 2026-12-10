@@ -282,7 +282,7 @@ mod prop_tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+
     use std::thread;
     use std::time::Duration;
 
@@ -301,14 +301,20 @@ mod prop_tests {
     use crate::note::Problem;
     use crate::test_context;
 
-    fn fixture() -> &'static PathBuf {
-        static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
-        FIXTURE.get_or_init(|| {
-            let directory = test_context::temp_dir();
-            let path = directory.join("note.md");
-            fs::write(&path, "").expect("fixture note");
-            path
-        })
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_note() -> (RemoveOnDrop, PathBuf) {
+        let directory = test_context::temp_dir();
+        let cleanup = RemoveOnDrop(directory.clone());
+        let path = directory.join("note.md");
+        fs::write(&path, "").expect("fixture note");
+        (cleanup, path)
     }
 
     fn kind_of(index: u8) -> (EventKind, bool) {
@@ -350,9 +356,9 @@ mod prop_tests {
         clippy::excessive_nesting,
         reason = "waiting on a real file watcher"
     )]
-    fn wait_for(wanted: &State) -> bool {
+    fn wait_for(wanted: State) -> bool {
         for _ in 0..150 {
-            if seen().as_ref() == Some(wanted) {
+            if seen() == Some(wanted) {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));
@@ -381,10 +387,11 @@ mod prop_tests {
         ) {
             let (kind_index, names, error_flag, watching_flag) = case;
             let _guard = test_context::lock();
+            let (_cleanup, fixture_path) = fixture_note();
             if watching_flag == 0 {
                 stop();
             } else {
-                prop_assert!(configure(fixture(), None));
+                prop_assert!(configure(&fixture_path, None));
             }
             let (kind, is_access) = kind_of(kind_index);
             let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
@@ -415,8 +422,8 @@ mod prop_tests {
             let mut model: Option<State> = None;
             for state in &states {
                 let changed = model.as_ref() != Some(state);
-                prop_assert_eq!(remember(state), changed);
-                model = Some(state.clone());
+                prop_assert_eq!(remember(*state), changed);
+                model = Some(*state);
             }
             stop();
         }
@@ -427,12 +434,13 @@ mod prop_tests {
         ) {
             let (first, second) = case;
             let _guard = test_context::lock();
+            let (_cleanup, fixture_path) = fixture_note();
             stop();
-            prop_assert!(configure(fixture(), first));
-            prop_assert!(configure(fixture(), second.clone()));
+            prop_assert!(configure(&fixture_path, first.as_deref()));
+            prop_assert!(configure(&fixture_path, second.as_deref()));
             let watching = lock(&WATCHING);
             let installed = watching.as_ref().expect("watching installed");
-            prop_assert_eq!(&installed.source, fixture());
+            prop_assert_eq!(&installed.source, &fixture_path);
             prop_assert_eq!(&installed.section, &second);
             drop(watching);
             stop();
@@ -445,18 +453,19 @@ mod prop_tests {
             let _guard = test_context::lock();
             stop();
             let directory = test_context::temp_dir();
+            let _cleanup = RemoveOnDrop(directory.clone());
             let path = directory.join("missing/note.md");
-            let _ = remember(&State::Content);
-            prop_assert!(configure(fixture(), None));
-            prop_assert!(!configure(&path, section.clone()));
+            let (_fixture_cleanup, fixture_path) = fixture_note();
+            let _ = remember(State::Content);
+            prop_assert!(configure(&fixture_path, None));
+            prop_assert!(!configure(&path, section.as_deref()));
             prop_assert!(lock(&WATCHING).is_none());
             prop_assert_eq!(seen(), Some(State::Content));
             let parent = path.parent().expect("parent");
             fs::create_dir_all(parent).expect("parent dir");
-            prop_assert!(configure(&path, section));
+            prop_assert!(configure(&path, section.as_deref()));
             prop_assert!(lock(&WATCHING).is_some());
             stop();
-            let _ = fs::remove_dir_all(&directory);
         }
 
         #[test]
@@ -477,6 +486,7 @@ mod prop_tests {
             let _guard = test_context::lock();
             stop();
             let directory = test_context::temp_dir();
+            let _cleanup = RemoveOnDrop(directory.clone());
             let path = directory.join("note.md");
             fs::write(&path, "").expect("empty note");
             let section = if section_flag == 0 {
@@ -484,23 +494,17 @@ mod prop_tests {
             } else {
                 Some("Todo".to_owned())
             };
+            prop_assert!(configure(&path, section.as_deref()));
             let initial = read_state(&path, section.as_deref());
+            let _ = remember(initial);
             for text in &writes {
                 fs::write(&path, text).expect("write");
             }
             let settled = read_state(&path, section.as_deref());
-            if settled == initial {
-                let _ = fs::remove_dir_all(&directory);
-            }
             prop_assume!(settled != initial);
-            prop_assert!(configure(&path, section));
-            let _ = remember(&initial);
-            let last = writes.last().expect("a write");
-            fs::write(&path, last).expect("write");
-            let reached = wait_for(&settled);
+            let reached = wait_for(settled);
             stop();
             prop_assert!(reached);
-            let _ = fs::remove_dir_all(&directory);
         }
     }
 }
