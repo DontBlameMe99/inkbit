@@ -39,6 +39,12 @@ pub fn build_plugin() -> Plugin {
 }
 #[must_use = "the exit code must be returned to the caller"]
 pub fn run() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("emit")
+        && env::args().nth(4).is_some()
+    {
+        eprintln!("noctalia: emit takes a target directory and a helper name");
+        return ExitCode::FAILURE;
+    }
     let code = noctalia_rs::run(&build_plugin());
     if code == ExitCode::SUCCESS
         && env::args().nth(1).as_deref() == Some("emit")
@@ -67,9 +73,19 @@ fn prune_bridge_file(path: &Path) -> io::Result<()> {
 }
 
 fn prune_bridge(source: &str) -> io::Result<String> {
-    let mut fixed = source.to_owned();
+    let mut fixed = String::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if RETIRED.iter().any(|role| {
+            trimmed == format!("\"{role}\",")
+                || trimmed == format!("\"{role}\"")
+        }) {
+            continue;
+        }
+        fixed.push_str(line);
+        fixed.push('\n');
+    }
     for role in RETIRED {
-        fixed = fixed.replace(&format!("  \"{role}\",\n"), "");
         if fixed.contains(&format!("\"{role}\"")) {
             return Err(io::Error::other(format!(
                 "the bridge still lists {role}"
@@ -90,5 +106,20 @@ mod tests {
             prune_bridge(source).expect("pruned"),
             "local COLOR_ROLES = {\n  \"primary\",\n}\n"
         );
+    }
+
+    #[test]
+    fn prune_bridge_drops_a_retired_last_entry_without_a_comma() {
+        let source = "roles = {\n  \"primary\",\n  \"outline\"\n}\n";
+        assert_eq!(
+            prune_bridge(source).expect("pruned"),
+            "roles = {\n  \"primary\",\n}\n"
+        );
+    }
+
+    #[test]
+    fn prune_bridge_rejects_a_retired_role_sharing_a_line() {
+        let source = "roles = { \"outline\", \"primary\" }\n";
+        assert!(prune_bridge(source).is_err());
     }
 }

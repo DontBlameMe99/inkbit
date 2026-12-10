@@ -54,8 +54,12 @@ static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 pub fn update(ctx: &Context) -> Result<Vec<Op>> {
     match ctx.event.as_str() {
         "click" => Ok(open_note(ctx)),
-        "render" | "enable" => Ok(render(ctx, false)),
-        "config_changed" => Ok(render(ctx, true)),
+        "render" => Ok(render(ctx, false)),
+        // Lifecycle events can drop the bar node host-side, so redraw in full
+        // even when the cached draw still matches.
+        "enable" | "outputs_changed" | "refresh" | "config_changed" => {
+            Ok(render(ctx, true))
+        }
         "exit" => {
             reset();
             Ok(Vec::new())
@@ -120,7 +124,9 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     let heading = heading_cow.as_deref().and_then(note::normalized_section);
 
     if !force && unchanged(ctx, raw.trim(), glyph, heading, hide_empty) {
-        return Vec::new();
+        // Rearm the timer without redrawing. `unchanged` only holds while
+        // watching, so the idle interval is the one to rearm.
+        return vec![Op::set_interval(IDLE_INTERVAL_MS)];
     }
 
     let target = note::resolve_ref(raw);
@@ -148,7 +154,12 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         if let Some(cached) = cache.as_mut() {
             cached.generation = drawn.generation;
         }
-        return Vec::new();
+        let interval = if drawn.watching {
+            IDLE_INTERVAL_MS
+        } else {
+            RETRY_INTERVAL_MS
+        };
+        return vec![Op::set_interval(interval)];
     }
     let interval = if drawn.watching {
         IDLE_INTERVAL_MS
@@ -633,12 +644,18 @@ mod prop_tests {
             let first = update(&ctx).expect("first render");
             prop_assert!(!first.is_empty());
             prop_assert_eq!(intervals(&first), vec![expected]);
-            prop_assert!(update(&ctx).expect("second render").is_empty());
+            prop_assert_eq!(
+                intervals(&update(&ctx).expect("second render")),
+                vec![expected]
+            );
             let forced = context_for(("config_changed", &raw_path), &heading, hide);
             let forced_ops = update(&forced).expect("config render");
             prop_assert!(!forced_ops.is_empty());
             prop_assert_eq!(intervals(&forced_ops), vec![expected]);
-            prop_assert!(update(&ctx).expect("third render").is_empty());
+            prop_assert_eq!(
+                intervals(&update(&ctx).expect("third render")),
+                vec![expected]
+            );
             reset();
             let _ = fs::remove_dir_all(&root);
         }
@@ -666,7 +683,10 @@ mod prop_tests {
             let second = update(&ctx).expect("retry render");
             prop_assert!(!second.is_empty());
             prop_assert_eq!(intervals(&second), vec![IDLE_INTERVAL_MS]);
-            prop_assert!(update(&ctx).expect("third render").is_empty());
+            prop_assert_eq!(
+                intervals(&update(&ctx).expect("third render")),
+                vec![IDLE_INTERVAL_MS]
+            );
             reset();
             let _ = fs::remove_dir_all(&root);
         }
