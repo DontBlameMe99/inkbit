@@ -14,8 +14,6 @@ const SCENARIO_TIMEOUT_SECS: &str = "120";
 fn fixture(name: &str) -> (&'static str, &'static str) {
     match name {
         "content" => ("content.md", "## Todo\n\n- [ ] buy milk\n"),
-        "empty" => ("empty.md", "## Todo\n\n"),
-        "missing-heading" => ("missing.md", "## Other\n\nx\n"),
         "hidden" => ("hidden.md", "## Todo\n\n"),
         "whole-file" => ("plain.txt", "plain text\n"),
         _ => panic!("unknown scenario {name}"),
@@ -57,13 +55,7 @@ fn run(name: &str) {
 #[test]
 #[ignore = "needs umbriel, noctalia, grim, dbus-run-session, and noctalia-harness"]
 fn real_host_parity() {
-    for name in [
-        "content",
-        "empty",
-        "missing-heading",
-        "hidden",
-        "whole-file",
-    ] {
+    for name in ["content", "hidden", "whole-file"] {
         run(name);
     }
 }

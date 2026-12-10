@@ -101,8 +101,6 @@ fresh private shell, so never use the user's running session to check your work.
 ### Predefined scenarios
 
 - `scenarios/content.json` covers a heading with text.
-- `scenarios/empty.json` covers an empty heading.
-- `scenarios/missing-heading.json` covers a heading that is not in the note.
 - `scenarios/hidden.json` covers hide when empty.
 - `scenarios/whole-file.json` covers a plain file with no heading.
 
