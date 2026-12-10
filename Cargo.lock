@@ -238,9 +238,9 @@ dependencies = [
 
 [[package]]
 name = "noctalia-rs"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f9c6516e60b8267845bece17191fe22c375b496adc6e6412e1f3cd744cf0893"
+checksum = "0e78fcc1920d93ee2dee59496120ebfd8ab989baf617f7babace26fbf3132b19"
 dependencies = [
  "chrono",
  "noctalia-rs-macros",
@@ -252,31 +252,35 @@ dependencies = [
 
 [[package]]
 name = "noctalia-rs-build"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a40e3a26ffcb8797d3c182a32ff01ade07ccce22fb902b9495b6f377d7152ec6"
+checksum = "7cf320b540e27d4fc97e04e632251465ddb06b8ffac134e7a527235b4b70ee94"
 dependencies = [
  "noctalia-rs-compiler",
+ "serde",
+ "serde_json",
  "syn 3.0.10",
  "toml",
 ]
 
 [[package]]
 name = "noctalia-rs-compiler"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97823b5db6ea518a1de70b06ad0451477d4783d98aabac358fb3486cb929167a"
+checksum = "911c6ba7aa7e0435b78ac27e5be0c250a9bf419353060d28a678b63770ffe6a0"
 dependencies = [
  "proc-macro2",
+ "quote",
  "syn 3.0.10",
 ]
 
 [[package]]
 name = "noctalia-rs-macros"
-version = "0.3.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bd32a023469b9f65723a4b22eb9adb8f8e7de46a137e0a9516e61012215771e"
+checksum = "bd2bf336762179f1792fc754c91c971239ccd00aa1613141981234ac9d795ded"
 dependencies = [
+ "noctalia-rs-compiler",
  "proc-macro2",
  "quote",
  "syn 3.0.10",

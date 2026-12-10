@@ -54,13 +54,13 @@ too_many_arguments            = "allow"
 needless_pass_by_value        = "allow"
 
 [dependencies]
-noctalia-rs = "0.3"
+noctalia-rs = "0.5"
 notify = "9"
 memchr = "2"
 serde_json = "1"
 
 [build-dependencies]
-noctalia-rs-build = "0.3"
+noctalia-rs-build = "0.5"
 
 
 [profile.release]
