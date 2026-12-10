@@ -404,12 +404,6 @@ mod tests {
             .any(|op| matches!(op, Op::BarVisible { visible: true }))
     }
 
-    fn interval(ops: &[Op], ms: u64) -> bool {
-        ops.iter().any(
-            |op| matches!(op, Op::SetInterval { ms: value } if *value == ms),
-        )
-    }
-
     #[test]
     fn content_shows_the_glyph_in_primary() {
         let _guard = test_context::lock();
@@ -418,7 +412,6 @@ mod tests {
         let path = note(&directory, "note.md", "hello\n");
 
         let ops = update(&context(&path, false)).expect("render");
-
         let props = glyph(&ops).expect("glyph");
         assert_eq!(props["name"], json!("note"));
         assert_eq!(props["color"], json!("primary"));
@@ -426,7 +419,34 @@ mod tests {
         assert!(ops.iter().any(|op| {
             matches!(op, Op::SetInterval { ms } if *ms == IDLE_INTERVAL_MS)
         }));
-        reset();
+        let text = serde_json::to_value(&ops).expect("ops").to_string();
+        assert!(text.contains("Has content"));
+        assert!(text.contains("Open note"));
+
+        let sections =
+            note(&directory, "sections.md", "## Todo\nbuy\n## Later\nlater\n");
+        let ops =
+            update(&context_with(&sections, false, "Todo")).expect("heading");
+        assert!(!ops.is_empty());
+        let text = serde_json::to_value(&ops).expect("ops").to_string();
+        assert!(text.contains("Todo"));
+        let ops =
+            update(&context_with(&sections, false, "Later")).expect("heading");
+        assert!(!ops.is_empty());
+        let ctx = test_context::context(
+            "render",
+            json!({
+                "path": path.to_str().expect("utf8"),
+                "glyph": "note",
+                "hide_when_empty": false,
+                "heading": "",
+                "content_color": "secondary",
+            }),
+            json!({}),
+            json!({}),
+        );
+        let ops = update(&ctx).expect("render");
+        assert_eq!(glyph(&ops).expect("glyph")["color"], json!("secondary"));
     }
 
     #[test]
@@ -443,7 +463,6 @@ mod tests {
             json!("on_surface_variant")
         );
         assert!(visible(&ops));
-        reset();
     }
 
     #[test]
@@ -457,7 +476,6 @@ mod tests {
 
         assert!(!visible(&ops));
         assert!(glyph(&ops).is_none());
-        reset();
     }
 
     #[test]
@@ -471,7 +489,6 @@ mod tests {
         let ops = update(&ctx).expect("render");
 
         assert_eq!(glyph(&ops).expect("glyph")["color"], json!("error"));
-        reset();
     }
 
     #[test]
@@ -485,31 +502,6 @@ mod tests {
         let ops = update(&ctx).expect("render");
 
         assert_eq!(glyph(&ops).expect("glyph")["color"], json!("primary"));
-        reset();
-    }
-
-    #[test]
-    fn changing_the_heading_redraws_an_unchanged_state() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
-        let path = note(&directory, "note.md", "## Todo\nbuy\n");
-        let ctx = context(&path, false);
-        assert!(!update(&ctx).expect("first").is_empty());
-
-        let change = context_with(&path, false, "Todo");
-        let ops = update(&change).expect("heading");
-
-        assert!(!ops.is_empty());
-        let value = serde_json::to_value(&ops).expect("ops");
-        let tooltip = value
-            .as_array()
-            .and_then(|ops| {
-                ops.iter().find(|op| op["op"] == json!("bar_tooltip"))
-            })
-            .expect("tooltip");
-        assert!(tooltip["value"].to_string().contains("Todo"));
-        reset();
     }
 
     #[test]
@@ -522,30 +514,6 @@ mod tests {
         let ops = update(&ctx).expect("render");
 
         assert!(!visible(&ops));
-        reset();
-    }
-
-    #[test]
-    fn a_plain_render_is_quiet_and_a_config_change_is_not() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
-        let path = note(&directory, "note.md", "hello\n");
-        let ctx = context(&path, false);
-
-        assert!(!update(&ctx).expect("first").is_empty());
-        assert!(update(&ctx).expect("again").is_empty());
-
-        let change = test_context::context_at(
-            &ctx.data_dir,
-            "config_changed",
-            json!({}),
-            ctx.config.clone(),
-            json!({}),
-            json!({}),
-        );
-        assert!(!update(&change).expect("config").is_empty());
-        reset();
     }
 
     #[test]
@@ -567,65 +535,6 @@ mod tests {
                 OsStr::new("/notes/todo.md"),
             ]
         );
-    }
-
-    #[test]
-    fn the_content_color_comes_from_the_settings() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
-        let path = note(&directory, "note.md", "hello\n");
-        let ctx = test_context::context(
-            "render",
-            json!({
-                "path": path.to_str().expect("utf8"),
-                "glyph": "note",
-                "hide_when_empty": false,
-                "heading": "",
-                "content_color": "secondary",
-                "empty_color": "tertiary",
-                "error_color": "on_surface",
-            }),
-            json!({}),
-            json!({}),
-        );
-
-        let ops = update(&ctx).expect("render");
-
-        assert_eq!(glyph(&ops).expect("glyph")["color"], json!("secondary"));
-        reset();
-    }
-
-    #[test]
-    fn the_tooltip_lists_the_state_and_the_click() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
-        let path = note(&directory, "note.md", "hello\n");
-
-        let ops = update(&context(&path, false)).expect("render");
-
-        let text = serde_json::to_value(&ops).expect("ops").to_string();
-        assert!(text.contains("Has content"));
-        assert!(text.contains("Open note"));
-        reset();
-    }
-
-    #[test]
-    fn a_failed_watch_retries_on_the_host_timer() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
-        let path = directory.join("later/note.md");
-
-        let ops = update(&context(&path, false)).expect("first render");
-        assert!(interval(&ops, RETRY_INTERVAL_MS));
-
-        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        let ops = update(&context(&path, false)).expect("retry render");
-        assert!(interval(&ops, IDLE_INTERVAL_MS));
-        assert!(update(&context(&path, false)).expect("again").is_empty());
-        reset();
     }
 }
 

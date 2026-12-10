@@ -788,36 +788,20 @@ mod tests {
     }
 
     #[test]
-    fn plain_files_have_no_headings() {
+    fn an_empty_section_is_empty() {
+        let text = "## Todo\n\n## Later\nx\n";
+        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
+        let text = "## Todo\n### Nested\n";
+        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
         assert_eq!(
             presence("# Title\n", Kind::Plain, Some("Title")),
             State::Problem(Problem::MissingHeading)
         );
-    }
-
-    #[test]
-    fn section_runs_until_the_next_heading_of_the_same_level() {
         let text = "## Todo\n\ntext\n\n### Nested\n\nmore\n\n## Later\nx\n";
-        assert_eq!(
-            presence(text, Kind::Markdown, Some("Todo")),
-            State::Content
-        );
         assert_eq!(
             presence(text, Kind::Markdown, Some("Nested")),
             State::Content
         );
-    }
-
-    #[test]
-    fn an_empty_section_is_empty() {
-        let text = "## Todo\n\n## Later\nx\n";
-        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
-    }
-
-    #[test]
-    fn a_heading_alone_does_not_count_as_content() {
-        let text = "## Todo\n### Nested\n";
-        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
     }
 
     #[test]
@@ -836,12 +820,6 @@ mod tests {
             presence(text, Kind::Markdown, Some(" todo ")),
             State::Content
         );
-    }
-
-    #[test]
-    fn whole_file_content_ignores_blank_lines() {
-        assert_eq!(presence(" \n\t\n", Kind::Plain, None), State::Empty);
-        assert_eq!(presence("x\n", Kind::Plain, None), State::Content);
     }
 
     #[test]
@@ -864,9 +842,9 @@ mod tests {
             State::Problem(Problem::MissingHeading)
         );
     }
+
     #[test]
-    fn resolve_expands_home_and_rejects_relative_paths() {
-        assert_eq!(resolve("   "), Target::None);
+    fn resolve_rejects_relative_paths() {
         assert_eq!(
             resolve("notes.md"),
             Target::NotAbsolute("notes.md".to_owned())

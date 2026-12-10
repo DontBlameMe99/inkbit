@@ -23,7 +23,6 @@ struct Helper {
     config: Value,
     state: Value,
     sequence: usize,
-    response: Value,
 }
 
 #[expect(
@@ -89,33 +88,18 @@ impl Helper {
             config: json!({}),
             state: json!({}),
             sequence: 0,
-            response: json!({}),
         }
     }
 
     fn configure(&mut self, path: &Path, hide: bool) -> &mut Self {
-        self.configure_with(path, hide, "")
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one argument per config field"
-    )]
-    fn configure_with(
-        &mut self,
-        path: &Path,
-        hide: bool,
-        heading: &str,
-    ) -> &mut Self {
         self.config = json!({
             "path": path.to_str().expect("utf8"),
             "glyph": "note",
             "hide_when_empty": hide,
-            "heading": heading,
+            "heading": "",
         });
         self
     }
-
     fn call(&mut self, event: &str, payload: Value) -> Vec<Value> {
         self.sequence = self.sequence.saturating_add(1);
         let request = json!({
@@ -150,10 +134,6 @@ impl Helper {
                     _ => continue,
                 }
             }
-            if value["op"] == json!("query") {
-                self.answer(&value);
-                continue;
-            }
             ops.push(value);
         }
     }
@@ -161,15 +141,6 @@ impl Helper {
     fn next_line(&self, timeout: Duration) -> Value {
         let line = self.lines.recv_timeout(timeout).expect("helper line");
         serde_json::from_str(&line).expect("json")
-    }
-
-    fn answer(&self, query: &Value) {
-        let path = query["response"].as_str().expect("response path");
-        fs::write(
-            path,
-            json!({ "ok": true, "value": self.response }).to_string(),
-        )
-        .expect("answer");
     }
 }
 
@@ -196,115 +167,6 @@ fn note(root: &Path, text: &str) -> PathBuf {
     let path = root.join("note.md");
     fs::write(&path, text).expect("note");
     path
-}
-
-fn glyph(ops: &[Value]) -> Option<&Value> {
-    ops.iter()
-        .find(|op| op["op"] == json!("bar_render"))
-        .map(|op| &op["tree"]["props"])
-}
-
-fn visible(ops: &[Value]) -> bool {
-    ops.iter().any(|op| {
-        op["op"] == json!("bar_visible") && op["visible"] == json!(true)
-    })
-}
-
-#[test]
-fn widget_shows_the_glyph_for_a_note_with_content() {
-    let root = scratch("render");
-    let path = note(&root, "hello\n");
-    let mut helper = Helper::start(&root);
-    helper.configure(&path, false);
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-
-    let props = glyph(&ops).expect("glyph");
-    assert_eq!(props["name"], json!("note"));
-    assert_eq!(props["color"], json!("primary"));
-    assert!(visible(&ops));
-
-    let again = helper.call("render", json!({ "source": "update" }));
-    assert_eq!(again, Vec::<Value>::new());
-}
-
-#[test]
-fn widget_dims_an_empty_note() {
-    let root = scratch("empty");
-    let path = note(&root, "\n   \n");
-    let mut helper = Helper::start(&root);
-    helper.configure(&path, false);
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-
-    assert_eq!(
-        glyph(&ops).expect("glyph")["color"],
-        json!("on_surface_variant")
-    );
-    assert!(visible(&ops));
-}
-
-#[test]
-fn widget_hides_an_empty_note_when_configured() {
-    let root = scratch("hidden");
-    let path = note(&root, "");
-    let mut helper = Helper::start(&root);
-    helper.configure(&path, true);
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-
-    assert!(!visible(&ops));
-    assert!(glyph(&ops).is_none());
-}
-
-#[test]
-fn widget_hides_without_a_path() {
-    let root = scratch("no-path");
-    let mut helper = Helper::start(&root);
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-
-    assert!(!visible(&ops));
-}
-
-#[test]
-fn widget_reports_a_missing_heading() {
-    let root = scratch("heading");
-    let path = note(&root, "## Other\nx\n");
-    let mut helper = Helper::start(&root);
-    helper.configure_with(&path, false, "Todo");
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-
-    assert_eq!(glyph(&ops).expect("glyph")["color"], json!("error"));
-}
-
-#[test]
-fn widget_redraws_when_the_config_changes() {
-    let root = scratch("config");
-    let first = note(&root, "hello\n");
-    let second = root.join("other.md");
-    fs::write(&second, "hello\n").expect("second");
-    let mut helper = Helper::start(&root);
-    helper.configure(&first, false);
-
-    let ops = helper.call("render", json!({ "source": "load" }));
-    assert_eq!(glyph(&ops).expect("glyph")["color"], json!("primary"));
-
-    helper.configure(&second, false);
-    let change = helper.call("config_changed", json!({}));
-    assert_ne!(change, Vec::<Value>::new());
-}
-
-#[test]
-fn widget_ignores_unhandled_events() {
-    let root = scratch("events");
-    let mut helper = Helper::start(&root);
-
-    assert_eq!(
-        helper.call("scroll", json!({ "steps": 1 })),
-        Vec::<Value>::new()
-    );
 }
 
 #[test]

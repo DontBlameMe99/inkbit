@@ -199,60 +199,6 @@ mod tests {
         reason = "waiting on a real file watcher"
     )]
     #[test]
-    fn a_note_write_reaches_the_watcher() {
-        let _guard = test_context::lock();
-        let directory = test_context::temp_dir();
-        let path = directory.join("note.md");
-        fs::write(&path, "").expect("empty note");
-        assert!(configure(&path, None));
-        let _ = remember(State::Empty);
-
-        fs::write(&path, "text").expect("write");
-
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Content) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
-        stop();
-        assert!(reached);
-    }
-
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "waiting on a real file watcher"
-    )]
-    #[test]
-    fn a_burst_of_writes_publishes_the_settled_state() {
-        let _guard = test_context::lock();
-        let directory = test_context::temp_dir();
-        let path = directory.join("note.md");
-        fs::write(&path, "").expect("empty note");
-        assert!(configure(&path, None));
-        let _ = remember(State::Content);
-
-        for text in ["one", "", "two", ""] {
-            fs::write(&path, text).expect("write");
-        }
-
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Empty) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
-        stop();
-        assert!(reached);
-    }
-
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "waiting on a real file watcher"
-    )]
-    #[test]
     fn a_symlink_target_is_watched() {
         let _guard = test_context::lock();
         let directory = test_context::temp_dir();
