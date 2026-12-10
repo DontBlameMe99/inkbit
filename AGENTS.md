@@ -89,7 +89,7 @@ doc files.
   Tests sit next to the code they exercise.
 - `noctalia.toml` and `catalog.toml` are the source of metadata and settings.
   `inkbit/plugin.toml` and `catalog.toml` must match. Keep the license in
-  `catalog.toml` and the workspace in sync.
+  `catalog.toml` and the package in sync.
 - When anything will become public, be it screenshots, GIFs in PRs, or other
   sources of media, **always** use fabricated demo timers.
 
@@ -100,12 +100,12 @@ fresh private shell, so never use the user's running session to check your work.
 
 ### Predefined scenarios
 
-- `scenarios/content.json` covers a heading with text.
-- `scenarios/hidden.json` covers hide when empty.
-- `scenarios/whole-file.json` covers a plain file with no heading.
+`scenarios/parity.json` is the one template. The cases in `tests/parity.rs`
+cover a heading with text, hide when empty, and a plain file with no heading.
 
 `cargo test --test parity -- --ignored` runs all of them. The parity test writes
-the note fixtures and replaces `{{note}}` before each run.
+the note fixtures and replaces `{{note}}`, `{{heading}}`, and `{{hide}}`
+before each run.
 
 ### Custom scenarios
 

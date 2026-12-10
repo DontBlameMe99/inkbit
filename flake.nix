@@ -56,6 +56,7 @@
           src = ./.;
           filter = path: _type:
             !(builtins.elem (baseNameOf (toString path)) [
+              "inkbit"
               "target"
               ".tmp"
               ".git"

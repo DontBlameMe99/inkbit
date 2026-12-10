@@ -29,7 +29,7 @@ const RETRY_INTERVAL_MS: u64 = 30_000;
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "shown and watched say different things about the bar"
+    reason = "shown and watch_failed say different things about the bar"
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Drawn {
@@ -37,9 +37,9 @@ struct Drawn {
     glyph: String,
     visible: bool,
     heading: Option<String>,
-    name: String,
-    role: String,
-    watching: bool,
+    file_name: String,
+    color: String,
+    watch_failed: bool,
     source: String,
     hide_empty: bool,
     generation: u64,
@@ -141,9 +141,9 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         glyph: glyph.to_owned(),
         visible,
         heading: heading.map(str::to_owned),
-        name: target_name(&target),
-        role: state_role(ctx, state),
-        watching: !watch_failed,
+        file_name: target_file_name(&target),
+        color: state_color(ctx, state),
+        watch_failed,
         source: raw.trim().to_owned(),
         hide_empty,
         generation,
@@ -154,21 +154,21 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         if let Some(cached) = cache.as_mut() {
             cached.generation = drawn.generation;
         }
-        let interval = if drawn.watching {
-            IDLE_INTERVAL_MS
-        } else {
+        let interval = if drawn.watch_failed {
             RETRY_INTERVAL_MS
+        } else {
+            IDLE_INTERVAL_MS
         };
         return vec![Op::set_interval(interval)];
     }
-    let interval = if drawn.watching {
-        IDLE_INTERVAL_MS
-    } else {
+    let interval = if drawn.watch_failed {
         RETRY_INTERVAL_MS
+    } else {
+        IDLE_INTERVAL_MS
     };
     let mut ops = vec![Op::set_interval(interval)];
     ops.extend(bar_ops(ctx, &drawn));
-    if !drawn.watching {
+    if drawn.watch_failed {
         ops.push(Op::log_static("inkbit: could not watch the note"));
     }
     *cache = Some(drawn);
@@ -223,13 +223,13 @@ fn unchanged(
     let Some(drawn) = cache.as_ref() else {
         return false;
     };
-    drawn.watching
+    !drawn.watch_failed
         && drawn.generation == watch::generation()
         && drawn.hide_empty == hide_empty
         && drawn.glyph == glyph
         && drawn.heading.as_deref() == heading
         && drawn.source == source
-        && role_matches(ctx, &drawn.role, drawn.state)
+        && color_matches(ctx, &drawn.color, drawn.state)
 }
 
 fn same(left: &Drawn, right: &Drawn) -> bool {
@@ -237,14 +237,14 @@ fn same(left: &Drawn, right: &Drawn) -> bool {
         && left.glyph == right.glyph
         && left.visible == right.visible
         && left.heading == right.heading
-        && left.name == right.name
-        && left.role == right.role
-        && left.watching == right.watching
+        && left.file_name == right.file_name
+        && left.color == right.color
+        && left.watch_failed == right.watch_failed
         && left.source == right.source
         && left.hide_empty == right.hide_empty
 }
 
-fn role_matches(ctx: &Context, role: &str, state: State) -> bool {
+fn color_matches(ctx: &Context, color: &str, state: State) -> bool {
     let (key, fallback) = match state {
         State::Content => ("content_color", "primary"),
         State::Empty | State::Unset => ("empty_color", "on_surface_variant"),
@@ -256,7 +256,7 @@ fn role_matches(ctx: &Context, role: &str, state: State) -> bool {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(fallback);
-    role == value
+    color == value
 }
 
 fn bar_ops(ctx: &Context, drawn: &Drawn) -> Vec<Op> {
@@ -272,7 +272,7 @@ fn bar_ops(ctx: &Context, drawn: &Drawn) -> Vec<Op> {
         json!({
             "name": drawn.glyph,
             "size": GLYPH_SIZE,
-            "color": drawn.role,
+            "color": drawn.color,
         }),
         Vec::new(),
     );
@@ -285,20 +285,20 @@ fn bar_ops(ctx: &Context, drawn: &Drawn) -> Vec<Op> {
     ]
 }
 
-fn color(ctx: &Context, key: &str, fallback: &str) -> String {
+fn setting_or(ctx: &Context, key: &str, fallback: &str) -> String {
     ctx.config_str(key)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn state_role(ctx: &Context, state: State) -> String {
+fn state_color(ctx: &Context, state: State) -> String {
     match state {
-        State::Content => color(ctx, "content_color", "primary"),
+        State::Content => setting_or(ctx, "content_color", "primary"),
         State::Empty | State::Unset => {
-            color(ctx, "empty_color", "on_surface_variant")
+            setting_or(ctx, "empty_color", "on_surface_variant")
         }
-        State::Problem(_) => color(ctx, "error_color", "error"),
+        State::Problem(_) => setting_or(ctx, "error_color", "error"),
     }
 }
 
@@ -307,8 +307,11 @@ fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
     let mut row = |key: String, value: String| {
         rows.push(json!({ "key": key, "value": value }));
     };
-    if !drawn.name.is_empty() {
-        row(drawn.name.clone(), ctx.tr(status_key(drawn.state), &[]));
+    if !drawn.file_name.is_empty() {
+        row(
+            drawn.file_name.clone(),
+            ctx.tr(status_key(drawn.state), &[]),
+        );
     }
     if let Some(heading) = &drawn.heading {
         row(ctx.tr("tooltip.heading", &[]), heading.clone());
@@ -330,7 +333,7 @@ const fn status_key(state: State) -> &'static str {
     }
 }
 
-fn target_name(target: &TargetRef<'_>) -> String {
+fn target_file_name(target: &TargetRef<'_>) -> String {
     match target {
         TargetRef::None => String::new(),
         TargetRef::Path(_) | TargetRef::Owned(_) => {
@@ -380,8 +383,6 @@ mod tests {
                 "hide_when_empty": hide,
                 "heading": heading,
             }),
-            json!({}),
-            json!({}),
         )
     }
 
@@ -437,8 +438,6 @@ mod tests {
                 "heading": "",
                 "content_color": "secondary",
             }),
-            json!({}),
-            json!({}),
         );
         let ops = update(&ctx).expect("render");
         assert_eq!(glyph(&ops).expect("glyph")["color"], json!("secondary"));
@@ -503,8 +502,7 @@ mod tests {
     fn no_path_hides_the_widget() {
         let _guard = test_context::lock();
         reset();
-        let ctx =
-            test_context::context("render", json!({}), json!({}), json!({}));
+        let ctx = test_context::context("render", json!({}));
 
         let ops = update(&ctx).expect("render");
 
@@ -564,8 +562,6 @@ mod prop_tests {
                 "hide_when_empty": hide,
                 "heading": heading,
             }),
-            json!({}),
-            json!({}),
         )
     }
 
