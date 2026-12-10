@@ -25,14 +25,6 @@ struct Helper {
     sequence: usize,
 }
 
-#[expect(
-    clippy::excessive_nesting,
-    reason = "the spool read loops mirror the bridge protocol"
-)]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the payload is moved into the request"
-)]
 impl Helper {
     fn start(root: &Path) -> Self {
         Self::start_with(root, None)

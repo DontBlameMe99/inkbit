@@ -14,8 +14,8 @@ use std::thread;
 use noctalia_rs::{Context, Op, Result, ui};
 use serde_json::{Value, json};
 
+use crate::lock;
 use crate::note::{self, Problem, State, Target, TargetRef};
-use crate::sync::lock;
 use crate::watch;
 
 const DEFAULT_GLYPH: &str = "note";
@@ -57,8 +57,7 @@ pub fn update(ctx: &Context) -> Result<Vec<Op>> {
         "render" | "enable" => Ok(render(ctx, false)),
         "config_changed" => Ok(render(ctx, true)),
         "exit" => {
-            watch::stop();
-            *lock(&DRAWN) = None;
+            reset();
             Ok(Vec::new())
         }
         _ => Ok(Vec::new()),
@@ -156,7 +155,7 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     } else {
         RETRY_INTERVAL_MS
     };
-    let mut ops = vec![Op::SetInterval { ms: interval }];
+    let mut ops = vec![Op::set_interval(interval)];
     ops.extend(bar_ops(ctx, &drawn));
     if !drawn.watching {
         ops.push(Op::log_static("inkbit: could not watch the note"));
@@ -202,10 +201,6 @@ fn observe(
 /// Whether the last drawn frame still matches this render, checked against
 /// borrowed config values so an unchanged render allocates nothing. The
 /// watch generation covers file changes, so no disk access happens here.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per config value the frame shows"
-)]
 fn unchanged(
     ctx: &Context,
     source: &str,
@@ -298,22 +293,16 @@ fn state_role(ctx: &Context, state: State) -> String {
 
 fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
     let mut rows = Vec::new();
+    let mut row = |key: String, value: String| {
+        rows.push(json!({ "key": key, "value": value }));
+    };
     if !drawn.name.is_empty() {
-        rows.push(json!({
-            "key": drawn.name,
-            "value": ctx.tr(status_key(drawn.state), &[]),
-        }));
+        row(drawn.name.clone(), ctx.tr(status_key(drawn.state), &[]));
     }
     if let Some(heading) = &drawn.heading {
-        rows.push(json!({
-            "key": ctx.tr("tooltip.heading", &[]),
-            "value": heading,
-        }));
+        row(ctx.tr("tooltip.heading", &[]), heading.clone());
     }
-    rows.push(json!({
-        "key": ctx.tr("tooltip.click", &[]),
-        "value": ctx.tr("tooltip.open", &[]),
-    }));
+    row(ctx.tr("tooltip.click", &[]), ctx.tr("tooltip.open", &[]));
     json!(rows)
 }
 
@@ -321,16 +310,12 @@ const fn status_key(state: State) -> &'static str {
     match state {
         State::Content => "tooltip.content",
         State::Empty | State::Unset => "tooltip.empty",
-        State::Problem(problem) => problem_key(problem),
-    }
-}
-
-const fn problem_key(problem: Problem) -> &'static str {
-    match problem {
-        Problem::MissingFile => "tooltip.missing_file",
-        Problem::MissingHeading => "tooltip.missing_heading",
-        Problem::NotAbsolute => "tooltip.not_absolute",
-        Problem::Unreadable => "tooltip.unreadable",
+        State::Problem(problem) => match problem {
+            Problem::MissingFile => "tooltip.missing_file",
+            Problem::MissingHeading => "tooltip.missing_heading",
+            Problem::NotAbsolute => "tooltip.not_absolute",
+            Problem::Unreadable => "tooltip.unreadable",
+        },
     }
 }
 
@@ -339,20 +324,19 @@ fn target_name(target: &TargetRef<'_>) -> String {
         TargetRef::None => String::new(),
         TargetRef::Path(_) | TargetRef::Owned(_) => {
             target.path().map_or_else(String::new, |path| {
-                path.file_name().map_or_else(
-                    || path.to_string_lossy().into_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                )
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
             })
         }
         TargetRef::NotAbsolute(raw) => (*raw).to_owned(),
     }
 }
 
-#[cfg(test)]
-pub fn reset() {
-    *lock(&DRAWN) = None;
+fn reset() {
     watch::stop();
+    *lock(&DRAWN) = None;
 }
 
 #[cfg(test)]
@@ -574,10 +558,6 @@ mod prop_tests {
         )
     }
 
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "collecting the interval from the ops"
-    )]
     fn intervals(ops: &[Op]) -> Vec<u64> {
         ops.iter()
             .filter_map(|op| {

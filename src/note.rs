@@ -26,21 +26,20 @@ pub enum Kind {
 
 impl Kind {
     /// The dialect for `path`. Only `.md`, `.markdown`, and `.typ` are markup.
-    #[must_use]
     pub fn of(path: &Path) -> Self {
-        let extension = path.extension().and_then(|value| value.to_str());
-        match extension {
-            Some(value) if value.eq_ignore_ascii_case("md") => Self::Markdown,
-            Some(value) if value.eq_ignore_ascii_case("markdown") => {
+        match path.extension().and_then(|value| value.to_str()) {
+            Some(value)
+                if value.eq_ignore_ascii_case("md")
+                    || value.eq_ignore_ascii_case("markdown") =>
+            {
                 Self::Markdown
             }
             Some(value) if value.eq_ignore_ascii_case("typ") => Self::Typst,
-            Some(_) | None => Self::Plain,
+            _ => Self::Plain,
         }
     }
 
     /// Whether a section can be picked in this dialect.
-    #[must_use]
     pub const fn markup(self) -> bool {
         matches!(self, Self::Markdown | Self::Typst)
     }
@@ -87,7 +86,6 @@ pub enum TargetRef<'a> {
 }
 
 impl TargetRef<'_> {
-    #[must_use]
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::None | Self::NotAbsolute(_) => None,
@@ -99,7 +97,6 @@ impl TargetRef<'_> {
 
 /// Resolves the configured path. `~/` is expanded, anything else must be
 /// absolute, because the helper's working directory is not the user's home.
-#[must_use]
 pub fn resolve(raw: &str) -> Target {
     match resolve_ref(raw) {
         TargetRef::None => Target::None,
@@ -111,23 +108,23 @@ pub fn resolve(raw: &str) -> Target {
 
 /// Resolves the configured path without allocating for an absolute path.
 /// The `HOME` lookup runs only for `~` paths.
-#[must_use]
 pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return TargetRef::None;
     }
-    if trimmed == "~" {
-        return var_os("HOME")
-            .map_or(TargetRef::NotAbsolute(trimmed), |home| {
-                TargetRef::Owned(PathBuf::from(home))
-            });
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return var_os("HOME")
-            .map_or(TargetRef::NotAbsolute(trimmed), |home| {
-                TargetRef::Owned(Path::new(&home).join(rest))
-            });
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        let rest = trimmed.strip_prefix("~/").unwrap_or("");
+        return var_os("HOME").map_or(
+            TargetRef::NotAbsolute(trimmed),
+            |home| {
+                TargetRef::Owned(if trimmed == "~" {
+                    PathBuf::from(home)
+                } else {
+                    Path::new(&home).join(rest)
+                })
+            },
+        );
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
@@ -179,10 +176,6 @@ thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per cache key part"
-)]
 fn cache_lookup(
     path: &Path,
     section: Option<&str>,
@@ -201,10 +194,6 @@ fn cache_lookup(
         None
     }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per cache key part"
-)]
 fn cache_store(
     path: &Path,
     section: Option<&str>,
@@ -227,7 +216,6 @@ fn cache_store(
 /// An unchanged file is answered from a fingerprint taken with `metadata`,
 /// without opening or scanning it. The scan itself reads large chunks and
 /// stops as soon as the answer cannot change any more.
-#[must_use]
 pub fn read(path: &Path, section: Option<&str>) -> State {
     let kind = Kind::of(path);
     match fs::metadata(path) {
@@ -264,7 +252,6 @@ fn scan_file(path: &Path, section: Option<&str>, kind: Kind) -> State {
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
 fn scan_with_buffer(
     path: &Path,
     section: Option<&str>,
@@ -313,7 +300,6 @@ fn scan_with_buffer(
     scan.finish()
 }
 
-#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
 fn handle_chunk(
     scan: &mut Scan<'_>,
     partial: &mut Vec<u8>,
@@ -343,7 +329,6 @@ fn handle_chunk(
     process_chunk(scan, partial, partial_ascii, chunk, chunk_ascii)
 }
 
-#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
 fn process_chunk(
     scan: &mut Scan<'_>,
     partial: &mut Vec<u8>,
@@ -376,7 +361,6 @@ fn process_chunk(
     Ok(None)
 }
 
-#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
 fn feed_line(
     scan: &mut Scan<'_>,
     partial: &mut Vec<u8>,
@@ -397,7 +381,6 @@ fn feed_line(
 
 /// Reports whether `text` holds content, optionally only under `section`.
 #[cfg(test)]
-#[must_use]
 pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
     let mut scan = Scan::new(kind, section);
     for line in text.lines() {
@@ -410,15 +393,10 @@ pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
 
 /// One pass over a note's lines, answering as soon as the state can no longer
 /// change.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "a fence and a section's content are independent"
-)]
 struct Scan<'a> {
     kind: Kind,
     name: Option<&'a str>,
     level: Option<usize>,
-    content: bool,
     fence: bool,
 }
 
@@ -434,7 +412,6 @@ impl<'a> Scan<'a> {
             kind,
             name: section.map(str::trim).filter(|value| !value.is_empty()),
             level: None,
-            content: false,
             fence: false,
         }
     }
@@ -457,7 +434,6 @@ impl<'a> Scan<'a> {
             return self.heading(depth, title);
         }
         if self.level.is_some() && !line.trim().is_empty() {
-            self.content = true;
             return Some(State::Content);
         }
         None
@@ -516,7 +492,6 @@ impl<'a> Scan<'a> {
             return self.heading(depth, text);
         }
         if self.level.is_some() && !is_blank_ascii(line) {
-            self.content = true;
             return Some(State::Content);
         }
         None
@@ -524,7 +499,7 @@ impl<'a> Scan<'a> {
 
     /// The settled state when the first byte alone decides this line.
     /// `Fallthrough` means the full fence and heading checks need to run.
-    fn first_byte_decides(&mut self, line: &[u8]) -> FirstByte {
+    fn first_byte_decides(&self, line: &[u8]) -> FirstByte {
         let Some(first) = line.first().copied() else {
             return FirstByte::Fallthrough;
         };
@@ -532,7 +507,6 @@ impl<'a> Scan<'a> {
             && !is_ascii_ws(first)
             && !matches!(first, b'#' | b'=' | b'`' | b'~')
         {
-            self.content = true;
             return FirstByte::Settled(Some(State::Content));
         }
         if self.level.is_some() {
@@ -548,7 +522,7 @@ impl<'a> Scan<'a> {
 
     fn heading(&mut self, depth: usize, title: &str) -> Option<State> {
         if self.level.is_some_and(|level| depth <= level) {
-            return Some(self.settled());
+            return Some(State::Empty);
         }
         let found = self.name.is_some_and(|name| same_heading(title, name));
         if self.level.is_none() && found {
@@ -558,16 +532,8 @@ impl<'a> Scan<'a> {
     }
 
     const fn finish(&self) -> State {
-        match self.level {
-            Some(_) => self.settled(),
-            None if self.name.is_none() => State::Empty,
-            None => State::Problem(Problem::MissingHeading),
-        }
-    }
-
-    const fn settled(&self) -> State {
-        if self.content {
-            State::Content
+        if self.level.is_none() && self.name.is_some() {
+            State::Problem(Problem::MissingHeading)
         } else {
             State::Empty
         }
@@ -585,21 +551,19 @@ fn same_heading(found: &str, wanted: &str) -> bool {
 
 /// Turns a heading setting into the text to match. A Markdown or Typst marker
 /// prefix is dropped when a space follows it, so `## Todo` and `= Later` work.
-#[must_use]
 pub fn normalized_section(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let marker = trimmed
-        .bytes()
-        .take_while(|byte| *byte == b'#' || *byte == b'=')
-        .count();
-    let text = match trimmed.get(marker..) {
-        Some(after) if starts_with_space(after) => after.trim(),
-        Some(_) | None => trimmed,
+    let after = trimmed.trim_start_matches(['#', '=']);
+    let text = if after.len() < trimmed.len() && after.starts_with([' ', '\t'])
+    {
+        after.trim()
+    } else {
+        trimmed
     };
-    if text.is_empty() { None } else { Some(text) }
+    Some(text)
 }
 
 const fn is_ascii_ws(byte: u8) -> bool {
@@ -641,28 +605,56 @@ fn is_fence_ascii(line: &[u8]) -> bool {
 }
 
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
-    match kind {
-        Kind::Markdown => markdown_heading(line),
-        Kind::Typst => typst_heading(line),
-        Kind::Plain => None,
+    let (trimmed, marker) = match kind {
+        Kind::Markdown => {
+            let trimmed = line.trim_start_matches(' ');
+            if line.len().saturating_sub(trimmed.len()) > 3 {
+                return None;
+            }
+            (trimmed, b'#')
+        }
+        Kind::Typst => {
+            if line.starts_with([' ', '\t']) {
+                return None;
+            }
+            (line, b'=')
+        }
+        Kind::Plain => return None,
+    };
+    let depth = trimmed.bytes().take_while(|byte| *byte == marker).count();
+    if !(1..=6).contains(&depth) {
+        return None;
     }
+    let after = trimmed.get(depth..)?;
+    if !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let text = if matches!(kind, Kind::Markdown) {
+        strip_closing_hashes(after.trim())
+    } else {
+        after.trim()
+    };
+    (!text.is_empty()).then_some((depth, text))
 }
 
 fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
-    match kind {
-        Kind::Markdown => markdown_heading_ascii(line),
-        Kind::Typst => typst_heading_ascii(line),
-        Kind::Plain => None,
-    }
-}
-
-fn markdown_heading_ascii(line: &[u8]) -> Option<(usize, &[u8])> {
-    let indent = line.iter().take_while(|byte| **byte == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let trimmed = line.get(indent..)?;
-    let depth = trimmed.iter().take_while(|byte| **byte == b'#').count();
+    let (trimmed, marker) = match kind {
+        Kind::Markdown => {
+            let indent = line.iter().take_while(|byte| **byte == b' ').count();
+            if indent > 3 {
+                return None;
+            }
+            (line.get(indent..)?, b'#')
+        }
+        Kind::Typst => {
+            if matches!(line.first(), Some(b' ' | b'\t')) {
+                return None;
+            }
+            (line, b'=')
+        }
+        Kind::Plain => return None,
+    };
+    let depth = trimmed.iter().take_while(|byte| **byte == marker).count();
     if !(1..=6).contains(&depth) {
         return None;
     }
@@ -670,30 +662,12 @@ fn markdown_heading_ascii(line: &[u8]) -> Option<(usize, &[u8])> {
     if !matches!(after.first(), Some(b' ' | b'\t')) {
         return None;
     }
-    let text = strip_closing_hashes_ascii(trim_ascii(after));
-    if text.is_empty() {
-        return None;
-    }
-    Some((depth, text))
-}
-
-fn typst_heading_ascii(line: &[u8]) -> Option<(usize, &[u8])> {
-    if matches!(line.first(), Some(b' ' | b'\t')) {
-        return None;
-    }
-    let depth = line.iter().take_while(|byte| **byte == b'=').count();
-    if !(1..=6).contains(&depth) {
-        return None;
-    }
-    let after = line.get(depth..)?;
-    if !matches!(after.first(), Some(b' ' | b'\t')) {
-        return None;
-    }
-    let text = trim_ascii(after);
-    if text.is_empty() {
-        return None;
-    }
-    Some((depth, text))
+    let text = if matches!(kind, Kind::Markdown) {
+        strip_closing_hashes_ascii(trim_ascii(after))
+    } else {
+        trim_ascii(after)
+    };
+    (!text.is_empty()).then_some((depth, text))
 }
 
 fn strip_closing_hashes_ascii(text: &[u8]) -> &[u8] {
@@ -713,63 +687,14 @@ fn strip_closing_hashes_ascii(text: &[u8]) -> &[u8] {
     }
 }
 
-fn markdown_heading(line: &str) -> Option<(usize, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len().saturating_sub(trimmed.len());
-    if indent > 3 {
-        return None;
-    }
-    let depth = trimmed.bytes().take_while(|byte| *byte == b'#').count();
-    if !(1..=6).contains(&depth) {
-        return None;
-    }
-    let after = trimmed.get(depth..)?;
-    if !starts_with_space(after) {
-        return None;
-    }
-    let text = strip_closing_hashes(after.trim());
-    if text.is_empty() {
-        return None;
-    }
-    Some((depth, text))
-}
-
-fn typst_heading(line: &str) -> Option<(usize, &str)> {
-    if line.starts_with([' ', '\t']) {
-        return None;
-    }
-    let depth = line.bytes().take_while(|byte| *byte == b'=').count();
-    if !(1..=6).contains(&depth) {
-        return None;
-    }
-    let after = line.get(depth..)?;
-    if !starts_with_space(after) {
-        return None;
-    }
-    let text = after.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some((depth, text))
-}
-
-fn starts_with_space(text: &str) -> bool {
-    text.starts_with(' ') || text.starts_with('\t')
-}
-
 fn strip_closing_hashes(text: &str) -> &str {
     let trimmed = text.trim_end_matches('#');
-    if trimmed.len() == text.len() {
+    if trimmed.len() == text.len()
+        || !(trimmed.is_empty() || trimmed.ends_with(char::is_whitespace))
+    {
         return text;
     }
-    let Some(before) = text.get(..trimmed.len()) else {
-        return text;
-    };
-    if before.is_empty() || before.ends_with(char::is_whitespace) {
-        before.trim_end()
-    } else {
-        text
-    }
+    trimmed.trim_end()
 }
 
 #[cfg(test)]
@@ -945,10 +870,6 @@ mod prop_tests {
             .map_or((State::Empty, None), |index| (State::Content, Some(index)))
     }
 
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "the section scan mirrors the production loop"
-    )]
     fn section_oracle(
         lines: &[String],
         kind: Kind,
