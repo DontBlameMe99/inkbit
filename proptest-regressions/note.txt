@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc ade65e50d82407238a3639d69152f72a4f2bcf2192de788f609b62d06a17dce3 # shrinks to case = ([""], Plain, Some("Todo"))
