@@ -14,8 +14,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use crate::lock;
 use crate::note::{self, State};
-use crate::sync::lock;
 use noctalia_rs::Op;
 use notify::{
     Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
@@ -47,7 +47,6 @@ static SEEN: Mutex<Option<State>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The current generation of the watched note.
-#[must_use]
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
@@ -57,7 +56,6 @@ fn bump() {
 }
 /// Points the watcher at `path`. Returns false when watching failed and the
 /// widget will only refresh on its own events.
-#[must_use]
 pub fn configure(path: &Path, section: Option<&str>) -> bool {
     let mut watching = lock(&WATCHING);
     if let Some(current) =
@@ -99,7 +97,6 @@ pub fn stop() {
 }
 
 /// Records the state that was last handled. Returns whether it changed.
-#[must_use]
 pub fn remember(state: State) -> bool {
     let mut seen = lock(&SEEN);
     if *seen == Some(state) {
@@ -181,7 +178,6 @@ fn emit(op: &Op) {
 }
 
 #[cfg(test)]
-#[must_use]
 pub fn seen() -> Option<State> {
     *lock(&SEEN)
 }
@@ -194,10 +190,6 @@ mod tests {
 
     use crate::test_context;
 
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "waiting on a real file watcher"
-    )]
     #[test]
     fn a_symlink_target_is_watched() {
         let _guard = test_context::lock();
@@ -298,10 +290,6 @@ mod prop_tests {
         note::read(path, section)
     }
 
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "waiting on a real file watcher"
-    )]
     fn wait_for(wanted: State) -> bool {
         for _ in 0..150 {
             if seen() == Some(wanted) {

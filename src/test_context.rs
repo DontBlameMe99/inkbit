@@ -1,14 +1,11 @@
-//! Test contexts: a plugin request without the bridge.
+//! Shared test scaffolding: a serial lock and fresh temp directories.
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use noctalia_rs::{Context, Parts};
-use serde_json::{Value, json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -27,40 +24,21 @@ pub fn temp_dir() -> PathBuf {
     path
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per request part the handler reads"
-)]
 pub fn context(
     event: &str,
-    config: Value,
-    state: Value,
-    host: Value,
-) -> Context {
-    context_at(&temp_dir(), event, json!({}), config, state, host)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per request part the handler reads"
-)]
-pub fn context_at(
-    directory: &Path,
-    event: &str,
-    payload: Value,
-    config: Value,
-    state: Value,
-    host: Value,
-) -> Context {
-    Context::new(
-        Parts {
+    config: serde_json::Value,
+    state: serde_json::Value,
+    host: serde_json::Value,
+) -> noctalia_rs::Context {
+    noctalia_rs::Context::new(
+        noctalia_rs::Parts {
             entry: "test".to_owned(),
             event: event.to_owned(),
-            payload,
+            payload: serde_json::json!({}),
             config,
             state,
             host,
-            data_dir: directory.to_path_buf(),
+            data_dir: temp_dir(),
         },
         crate::build_plugin().translations_value(),
     )
