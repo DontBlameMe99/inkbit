@@ -21,7 +21,6 @@ struct Helper {
     boot: String,
     run_dir: PathBuf,
     config: Value,
-    state: Value,
     sequence: usize,
 }
 
@@ -78,7 +77,6 @@ impl Helper {
             boot: ready["boot"].as_str().expect("boot").to_owned(),
             run_dir: PathBuf::from(ready["spool"].as_str().expect("spool")),
             config: json!({}),
-            state: json!({}),
             sequence: 0,
         }
     }
@@ -100,7 +98,7 @@ impl Helper {
             "event": event,
             "payload": payload,
             "config": self.config,
-            "state": self.state,
+            "state": json!({}),
             "host": host(),
         });
         let name = format!("{:012}", self.sequence);
@@ -148,8 +146,9 @@ fn host() -> Value {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let path =
-        env::temp_dir().join(format!("inkbit-flow-{}-{name}", process::id()));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-tmp")
+        .join(format!("inkbit-flow-{}-{name}", process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).expect("scratch");
     path

@@ -25,7 +25,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 #[must_use]
-pub fn build_plugin() -> Plugin {
+pub(crate) fn build_plugin() -> Plugin {
     let mut plugin = plugin();
     for (key, value) in TRANSLATIONS {
         plugin = plugin.tr(*key, *value);

@@ -185,7 +185,6 @@ dependencies = [
  "noctalia-rs-build",
  "notify",
  "proptest",
- "serde",
  "serde_json",
 ]
 
