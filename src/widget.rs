@@ -5,6 +5,7 @@
 //! change arrives as a normal config event and the state tick stays the only
 //! push path from the watcher.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use std::thread;
 use noctalia_rs::{Context, Op, Result, ui};
 use serde_json::{Value, json};
 
-use crate::note::{self, Problem, State, Target};
+use crate::note::{self, Problem, State, Target, TargetRef};
 use crate::sync::lock;
 use crate::watch;
 
@@ -39,6 +40,9 @@ struct Drawn {
     name: String,
     role: String,
     watching: bool,
+    source: String,
+    hide_empty: bool,
+    generation: u64,
 }
 
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
@@ -104,42 +108,49 @@ fn launch(command: &str, path: &Path) -> bool {
 }
 
 fn render(ctx: &Context, force: bool) -> Vec<Op> {
-    let raw = ctx.config_str("path").unwrap_or_default().into_owned();
-    let glyph = ctx
-        .config_str("glyph")
-        .map(|value| value.trim().to_owned())
+    let raw_cow = ctx.config_str("path").unwrap_or(Cow::Borrowed(""));
+    let raw = &raw_cow;
+    let glyph_cow = ctx.config_str("glyph");
+    let glyph = glyph_cow
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_GLYPH.to_owned());
+        .unwrap_or(DEFAULT_GLYPH);
     let hide_empty = ctx.config_bool("hide_when_empty", false);
+    let heading_cow = ctx.config_str("heading");
+    let heading = heading_cow.as_deref().and_then(note::normalized_section);
 
-    let target = note::resolve(&raw);
-    let heading = ctx
-        .config_str("heading")
-        .and_then(|value| note::normalize_section(&value));
-    let (state, watch_failed) = observe(&target, heading.as_deref());
+    if !force && unchanged(ctx, raw.trim(), glyph, heading, hide_empty) {
+        return Vec::new();
+    }
+
+    let target = note::resolve_ref(raw);
+    let (state, watch_failed, generation) = observe(&target, heading);
     let visible = match &state {
         State::Unset => false,
         State::Empty => !hide_empty,
         State::Content | State::Problem(_) => true,
     };
-    let role = state_role(ctx, &state);
     let drawn = Drawn {
         state,
-        glyph,
+        glyph: glyph.to_owned(),
         visible,
-        heading,
+        heading: heading.map(str::to_owned),
         name: target_name(&target),
-        role,
+        role: state_role(ctx, state),
         watching: !watch_failed,
+        source: raw.trim().to_owned(),
+        hide_empty,
+        generation,
     };
 
     let mut cache = lock(&DRAWN);
-    if !force && cache.as_ref() == Some(&drawn) {
+    if !force && cache.as_ref().is_some_and(|cached| same(cached, &drawn)) {
+        if let Some(cached) = cache.as_mut() {
+            cached.generation = drawn.generation;
+        }
         return Vec::new();
     }
-    *cache = Some(drawn.clone());
-    drop(cache);
-
     let interval = if drawn.watching {
         IDLE_INTERVAL_MS
     } else {
@@ -150,26 +161,96 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     if !drawn.watching {
         ops.push(Op::log_static("inkbit: could not watch the note"));
     }
+    *cache = Some(drawn);
     ops
 }
 
-fn observe(target: &Target, heading: Option<&str>) -> (State, bool) {
+/// Reads the note and returns its state, whether watching failed, and the
+/// watch generation sampled before the read. Sampling before the read means
+/// a write that lands during the read advances the generation past the
+/// returned value, so the frame is never stamped current over a stale read.
+fn observe(
+    target: &TargetRef<'_>,
+    heading: Option<&str>,
+) -> (State, bool, u64) {
     match target {
-        Target::None => {
+        TargetRef::None => {
             watch::stop();
-            (State::Unset, false)
+            (State::Unset, false, watch::generation())
         }
-        Target::NotAbsolute(_) => {
+        TargetRef::NotAbsolute(_) => {
             watch::stop();
-            (State::Problem(Problem::NotAbsolute), false)
+            (
+                State::Problem(Problem::NotAbsolute),
+                false,
+                watch::generation(),
+            )
         }
-        Target::Path(path) => {
-            let watching = watch::configure(path, heading.map(str::to_owned));
+        TargetRef::Path(_) | TargetRef::Owned(_) => {
+            let Some(path) = target.path() else {
+                return (State::Unset, false, watch::generation());
+            };
+            let watching = watch::configure(path, heading);
+            let generation = watch::generation();
             let state = note::read(path, heading);
-            let _ = watch::remember(&state);
-            (state, !watching)
+            let _ = watch::remember(state);
+            (state, !watching, generation)
         }
     }
+}
+
+/// Whether the last drawn frame still matches this render, checked against
+/// borrowed config values so an unchanged render allocates nothing. The
+/// watch generation covers file changes, so no disk access happens here.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per config value the frame shows"
+)]
+fn unchanged(
+    ctx: &Context,
+    source: &str,
+    glyph: &str,
+    heading: Option<&str>,
+    hide_empty: bool,
+) -> bool {
+    let cache = lock(&DRAWN);
+    let Some(drawn) = cache.as_ref() else {
+        return false;
+    };
+    drawn.watching
+        && drawn.generation == watch::generation()
+        && drawn.hide_empty == hide_empty
+        && drawn.glyph == glyph
+        && drawn.heading.as_deref() == heading
+        && drawn.source == source
+        && role_matches(ctx, &drawn.role, drawn.state)
+}
+
+fn same(left: &Drawn, right: &Drawn) -> bool {
+    left.state == right.state
+        && left.glyph == right.glyph
+        && left.visible == right.visible
+        && left.heading == right.heading
+        && left.name == right.name
+        && left.role == right.role
+        && left.watching == right.watching
+        && left.source == right.source
+        && left.hide_empty == right.hide_empty
+}
+
+fn role_matches(ctx: &Context, role: &str, state: State) -> bool {
+    let (key, fallback) = match state {
+        State::Content => ("content_color", "primary"),
+        State::Empty | State::Unset => ("empty_color", "on_surface_variant"),
+        State::Problem(_) => ("error_color", "error"),
+    };
+    let configured = ctx.config_str(key);
+    let value = configured
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback);
+    role == value
 }
 
 fn bar_ops(ctx: &Context, drawn: &Drawn) -> Vec<Op> {
@@ -205,7 +286,7 @@ fn color(ctx: &Context, key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn state_role(ctx: &Context, state: &State) -> String {
+fn state_role(ctx: &Context, state: State) -> String {
     match state {
         State::Content => color(ctx, "content_color", "primary"),
         State::Empty | State::Unset => {
@@ -220,7 +301,7 @@ fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
     if !drawn.name.is_empty() {
         rows.push(json!({
             "key": drawn.name,
-            "value": ctx.tr(status_key(&drawn.state), &[]),
+            "value": ctx.tr(status_key(drawn.state), &[]),
         }));
     }
     if let Some(heading) = &drawn.heading {
@@ -236,11 +317,11 @@ fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
     json!(rows)
 }
 
-const fn status_key(state: &State) -> &'static str {
+const fn status_key(state: State) -> &'static str {
     match state {
         State::Content => "tooltip.content",
         State::Empty | State::Unset => "tooltip.empty",
-        State::Problem(problem) => problem_key(*problem),
+        State::Problem(problem) => problem_key(problem),
     }
 }
 
@@ -253,14 +334,18 @@ const fn problem_key(problem: Problem) -> &'static str {
     }
 }
 
-fn target_name(target: &Target) -> String {
+fn target_name(target: &TargetRef<'_>) -> String {
     match target {
-        Target::None => String::new(),
-        Target::Path(path) => path.file_name().map_or_else(
-            || path.to_string_lossy().into_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        ),
-        Target::NotAbsolute(raw) => raw.clone(),
+        TargetRef::None => String::new(),
+        TargetRef::Path(_) | TargetRef::Owned(_) => {
+            target.path().map_or_else(String::new, |path| {
+                path.file_name().map_or_else(
+                    || path.to_string_lossy().into_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            })
+        }
+        TargetRef::NotAbsolute(raw) => (*raw).to_owned(),
     }
 }
 

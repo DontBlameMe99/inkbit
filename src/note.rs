@@ -5,12 +5,18 @@
 //! A heading ends the section it belongs to when one of the same or a higher
 //! level follows, so nested subheadings stay part of their parent.
 
-use std::env;
+use std::cell::RefCell;
+use std::env::var_os;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::str::from_utf8;
+use std::sync::{Mutex, PoisonError};
 
-/// The note's dialect, read from its extension.
+use memchr::memchr;
+
+/// The dialect for `path`. Only `.md`, `.markdown`, and `.typ` are markup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Markdown,
@@ -41,7 +47,7 @@ impl Kind {
 }
 
 /// What the widget needs to draw.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     /// No path is configured, so there is nothing to watch.
     Unset,
@@ -70,58 +76,323 @@ pub enum Target {
     NotAbsolute(String),
 }
 
+/// The configured path, borrowed where the setting allows it.
+/// The configured path, borrowed where the setting allows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TargetRef<'a> {
+    None,
+    Path(&'a Path),
+    Owned(PathBuf),
+    NotAbsolute(&'a str),
+}
+
+impl TargetRef<'_> {
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::None | Self::NotAbsolute(_) => None,
+            Self::Path(path) => Some(path),
+            Self::Owned(path) => Some(path.as_path()),
+        }
+    }
+}
+
 /// Resolves the configured path. `~/` is expanded, anything else must be
 /// absolute, because the helper's working directory is not the user's home.
 #[must_use]
 pub fn resolve(raw: &str) -> Target {
+    match resolve_ref(raw) {
+        TargetRef::None => Target::None,
+        TargetRef::Path(path) => Target::Path(path.to_path_buf()),
+        TargetRef::Owned(path) => Target::Path(path),
+        TargetRef::NotAbsolute(value) => Target::NotAbsolute(value.to_owned()),
+    }
+}
+
+/// Resolves the configured path without allocating for an absolute path.
+/// The `HOME` lookup runs only for `~` paths.
+#[must_use]
+pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Target::None;
+        return TargetRef::None;
     }
-    let home = env::var_os("HOME");
     if trimmed == "~" {
-        return home.map_or_else(
-            || Target::NotAbsolute(trimmed.to_owned()),
-            |value| Target::Path(PathBuf::from(value)),
-        );
+        return var_os("HOME")
+            .map_or(TargetRef::NotAbsolute(trimmed), |home| {
+                TargetRef::Owned(PathBuf::from(home))
+            });
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home.map_or_else(
-            || Target::NotAbsolute(trimmed.to_owned()),
-            |value| Target::Path(Path::new(&value).join(rest)),
-        );
+        return var_os("HOME")
+            .map_or(TargetRef::NotAbsolute(trimmed), |home| {
+                TargetRef::Owned(Path::new(&home).join(rest))
+            });
     }
-    let path = PathBuf::from(trimmed);
+    let path = Path::new(trimmed);
     if path.is_absolute() {
-        Target::Path(path)
+        TargetRef::Path(path)
     } else {
-        Target::NotAbsolute(trimmed.to_owned())
+        TargetRef::NotAbsolute(trimmed)
     }
+}
+
+/// Identity of a file's contents for the scan cache. A write changes the
+/// size, the mtime, or the ctime at nanosecond resolution, and an atomic
+/// save changes the inode, so equal fingerprints mean equal contents.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Fingerprint {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl Fingerprint {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+struct Cached {
+    path: PathBuf,
+    section: Option<String>,
+    kind: Kind,
+    fingerprint: Fingerprint,
+    state: State,
+}
+
+static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+thread_local! {
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per cache key part"
+)]
+fn cache_lookup(
+    path: &Path,
+    section: Option<&str>,
+    kind: Kind,
+    fingerprint: &Fingerprint,
+) -> Option<State> {
+    let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = cache.as_ref()?;
+    if entry.path == path
+        && entry.section.as_deref() == section
+        && entry.kind == kind
+        && entry.fingerprint == *fingerprint
+    {
+        Some(entry.state)
+    } else {
+        None
+    }
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per cache key part"
+)]
+fn cache_store(
+    path: &Path,
+    section: Option<&str>,
+    kind: Kind,
+    fingerprint: Fingerprint,
+    state: State,
+) {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    *cache = Some(Cached {
+        path: path.to_path_buf(),
+        section: section.map(str::to_owned),
+        kind,
+        fingerprint,
+        state,
+    });
 }
 
 /// Reads `path` and reports its state under `section`.
 ///
-/// The scan stops as soon as the answer cannot change any more, so a note with
-/// content costs a few lines instead of the whole file.
+/// An unchanged file is answered from a fingerprint taken with `metadata`,
+/// without opening or scanning it. The scan itself reads large chunks and
+/// stops as soon as the answer cannot change any more.
 #[must_use]
 pub fn read(path: &Path, section: Option<&str>) -> State {
-    let file = match fs::File::open(path) {
+    let kind = Kind::of(path);
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            let fingerprint = Fingerprint::from_metadata(&metadata);
+            if let Some(state) = cache_lookup(path, section, kind, &fingerprint)
+            {
+                return state;
+            }
+            let state = scan_file(path, section, kind);
+            if !matches!(
+                state,
+                State::Problem(Problem::MissingFile | Problem::Unreadable)
+            ) {
+                cache_store(path, section, kind, fingerprint, state);
+            }
+            state
+        }
+        Ok(_) => State::Problem(Problem::Unreadable),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            State::Problem(Problem::MissingFile)
+        }
+        Err(_) => scan_file(path, section, kind),
+    }
+}
+
+fn scan_file(path: &Path, section: Option<&str>, kind: Kind) -> State {
+    SCRATCH.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        if buffer.len() < 65_536 {
+            buffer.resize(65_536, 0);
+        }
+        scan_with_buffer(path, section, kind, &mut buffer)
+    })
+}
+
+#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
+fn scan_with_buffer(
+    path: &Path,
+    section: Option<&str>,
+    kind: Kind,
+    buffer: &mut [u8],
+) -> State {
+    let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return State::Problem(Problem::MissingFile);
         }
         Err(_) => return State::Problem(Problem::Unreadable),
     };
-    let mut scan = Scan::new(Kind::of(path), section);
-    for line in BufReader::new(file).lines() {
-        let Ok(text) = line else {
+    let mut scan = Scan::new(kind, section);
+    let mut partial: Vec<u8> = Vec::new();
+    let mut partial_ascii = true;
+    let mut ascii_mode = true;
+    loop {
+        let count = match file.read(buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => return State::Problem(Problem::Unreadable),
+        };
+        let Some(chunk) = buffer.get(..count) else {
             return State::Problem(Problem::Unreadable);
         };
-        if let Some(state) = scan.line(&text) {
-            return state;
+        match handle_chunk(
+            &mut scan,
+            &mut partial,
+            &mut partial_ascii,
+            &mut ascii_mode,
+            chunk,
+        ) {
+            Ok(Some(state)) => return state,
+            Ok(None) => {}
+            Err(()) => return State::Problem(Problem::Unreadable),
+        }
+    }
+    if !partial.is_empty() {
+        match scan.line_bytes(&partial, partial_ascii) {
+            Ok(Some(state)) => return state,
+            Ok(None) => {}
+            Err(()) => return State::Problem(Problem::Unreadable),
         }
     }
     scan.finish()
+}
+
+#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
+fn handle_chunk(
+    scan: &mut Scan<'_>,
+    partial: &mut Vec<u8>,
+    partial_ascii: &mut bool,
+    ascii_mode: &mut bool,
+    chunk: &[u8],
+) -> Result<Option<State>, ()> {
+    if chunk.iter().all(|byte| is_ascii_ws(*byte))
+        && partial.iter().all(|byte| is_ascii_ws(*byte))
+    {
+        // Keep the trailing whitespace as the next line's start, so a
+        // whitespace run crossing the chunk boundary keeps its indent.
+        match chunk.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => {
+                partial.clear();
+                let rest = chunk.get(index.saturating_add(1)..).unwrap_or(&[]);
+                partial.extend_from_slice(rest);
+            }
+            None => partial.extend_from_slice(chunk),
+        }
+        return Ok(None);
+    }
+    let chunk_ascii = *ascii_mode && chunk.is_ascii();
+    if *ascii_mode && !chunk_ascii {
+        *ascii_mode = false;
+    }
+    process_chunk(scan, partial, partial_ascii, chunk, chunk_ascii)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
+fn process_chunk(
+    scan: &mut Scan<'_>,
+    partial: &mut Vec<u8>,
+    partial_ascii: &mut bool,
+    chunk: &[u8],
+    chunk_ascii: bool,
+) -> Result<Option<State>, ()> {
+    let mut pos = 0_usize;
+    while pos < chunk.len() {
+        let rest = chunk.get(pos..).unwrap_or(&[]);
+        let Some(found) = memchr(b'\n', rest) else {
+            break;
+        };
+        let end = pos.saturating_add(found);
+        let Some(line) = chunk.get(pos..end) else {
+            return Err(());
+        };
+        match feed_line(scan, partial, partial_ascii, line, chunk_ascii) {
+            Ok(Some(state)) => return Ok(Some(state)),
+            Ok(None) => {}
+            Err(()) => return Err(()),
+        }
+        pos = end.saturating_add(1);
+    }
+    let rest = chunk.get(pos..).unwrap_or(&[]);
+    partial.extend_from_slice(rest);
+    if !chunk_ascii {
+        *partial_ascii = false;
+    }
+    Ok(None)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one argument per scan input")]
+fn feed_line(
+    scan: &mut Scan<'_>,
+    partial: &mut Vec<u8>,
+    partial_ascii: &mut bool,
+    line: &[u8],
+    chunk_ascii: bool,
+) -> Result<Option<State>, ()> {
+    if partial.is_empty() {
+        scan.line_bytes(line, chunk_ascii)
+    } else {
+        partial.extend_from_slice(line);
+        let result = scan.line_bytes(partial, *partial_ascii && chunk_ascii);
+        partial.clear();
+        *partial_ascii = true;
+        result
+    }
 }
 
 /// Reports whether `text` holds content, optionally only under `section`.
@@ -149,6 +420,12 @@ struct Scan<'a> {
     level: Option<usize>,
     content: bool,
     fence: bool,
+}
+
+/// What the first byte of a line decides, if anything.
+enum FirstByte {
+    Fallthrough,
+    Settled(Option<State>),
 }
 
 impl<'a> Scan<'a> {
@@ -184,6 +461,89 @@ impl<'a> Scan<'a> {
             return Some(State::Content);
         }
         None
+    }
+
+    /// `line` without its terminator. A non-ASCII line goes through the
+    /// `str` path, so invalid UTF-8 is reported exactly as `lines` did.
+    fn line_bytes(
+        &mut self,
+        raw: &[u8],
+        ascii: bool,
+    ) -> Result<Option<State>, ()> {
+        let line = match raw.last() {
+            Some(b'\r') => {
+                raw.get(..raw.len().saturating_sub(1)).unwrap_or(&[])
+            }
+            _ => raw,
+        };
+        if ascii || line.is_ascii() {
+            Ok(self.line_ascii(line))
+        } else {
+            from_utf8(line)
+                .ok()
+                .map_or(Err(()), |text| Ok(self.line(text)))
+        }
+    }
+
+    fn line_ascii(&mut self, line: &[u8]) -> Option<State> {
+        if self.name.is_none() {
+            return match line.first() {
+                Some(byte) if !is_ascii_ws(*byte) => Some(State::Content),
+                _ => (!is_blank_ascii(line)).then_some(State::Content),
+            };
+        }
+        if !self.kind.markup() {
+            return Some(State::Problem(Problem::MissingHeading));
+        }
+        if matches!(line.first(), Some(byte) if is_ascii_ws(*byte))
+            && is_blank_ascii(line)
+        {
+            return None;
+        }
+        // Fast dispatch on the first byte. Anything that could be a heading,
+        // a fence, or indented content falls through to the full checks.
+        if let FirstByte::Settled(state) = self.first_byte_decides(line) {
+            return state;
+        }
+        if is_fence_ascii(line) {
+            self.fence = !self.fence;
+            return None;
+        }
+        if !self.fence
+            && let Some((depth, title)) = parse_heading_ascii(line, self.kind)
+        {
+            let text = from_utf8(title).ok()?;
+            return self.heading(depth, text);
+        }
+        if self.level.is_some() && !is_blank_ascii(line) {
+            self.content = true;
+            return Some(State::Content);
+        }
+        None
+    }
+
+    /// The settled state when the first byte alone decides this line.
+    /// `Fallthrough` means the full fence and heading checks need to run.
+    fn first_byte_decides(&mut self, line: &[u8]) -> FirstByte {
+        let Some(first) = line.first().copied() else {
+            return FirstByte::Fallthrough;
+        };
+        if self.level.is_some()
+            && !is_ascii_ws(first)
+            && !matches!(first, b'#' | b'=' | b'`' | b'~')
+        {
+            self.content = true;
+            return FirstByte::Settled(Some(State::Content));
+        }
+        if self.level.is_some() {
+            return FirstByte::Fallthrough;
+        }
+        match first {
+            b'#' if self.kind == Kind::Markdown => FirstByte::Fallthrough,
+            b'=' if self.kind == Kind::Typst => FirstByte::Fallthrough,
+            b'`' | b'~' | b' ' | b'\t' | 0x0B | 0x0C => FirstByte::Fallthrough,
+            _ => FirstByte::Settled(None),
+        }
     }
 
     fn heading(&mut self, depth: usize, title: &str) -> Option<State> {
@@ -226,24 +586,48 @@ fn same_heading(found: &str, wanted: &str) -> bool {
 /// Turns a heading setting into the text to match. A Markdown or Typst marker
 /// prefix is dropped when a space follows it, so `## Todo` and `= Later` work.
 #[must_use]
-pub fn normalize_section(raw: &str) -> Option<String> {
+pub fn normalized_section(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let marker = trimmed
-        .chars()
-        .take_while(|value| *value == '#' || *value == '=')
+        .bytes()
+        .take_while(|byte| *byte == b'#' || *byte == b'=')
         .count();
     let text = match trimmed.get(marker..) {
         Some(after) if starts_with_space(after) => after.trim(),
         Some(_) | None => trimmed,
     };
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_owned())
-    }
+    if text.is_empty() { None } else { Some(text) }
+}
+
+const fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+fn is_blank_ascii(line: &[u8]) -> bool {
+    line.iter().all(|byte| is_ascii_ws(*byte))
+}
+
+fn trim_ascii_start(line: &[u8]) -> &[u8] {
+    let start = line
+        .iter()
+        .position(|byte| !is_ascii_ws(*byte))
+        .unwrap_or(line.len());
+    line.get(start..).unwrap_or(&[])
+}
+
+fn trim_ascii_end(line: &[u8]) -> &[u8] {
+    let end = line
+        .iter()
+        .rposition(|byte| !is_ascii_ws(*byte))
+        .map_or(0, |index| index.saturating_add(1));
+    line.get(..end).unwrap_or(&[])
+}
+
+fn trim_ascii(line: &[u8]) -> &[u8] {
+    trim_ascii_end(trim_ascii_start(line))
 }
 
 fn is_fence(line: &str) -> bool {
@@ -251,11 +635,81 @@ fn is_fence(line: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
+fn is_fence_ascii(line: &[u8]) -> bool {
+    let trimmed = trim_ascii_start(line);
+    trimmed.starts_with(b"```") || trimmed.starts_with(b"~~~")
+}
+
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
     match kind {
         Kind::Markdown => markdown_heading(line),
         Kind::Typst => typst_heading(line),
         Kind::Plain => None,
+    }
+}
+
+fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
+    match kind {
+        Kind::Markdown => markdown_heading_ascii(line),
+        Kind::Typst => typst_heading_ascii(line),
+        Kind::Plain => None,
+    }
+}
+
+fn markdown_heading_ascii(line: &[u8]) -> Option<(usize, &[u8])> {
+    let indent = line.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let trimmed = line.get(indent..)?;
+    let depth = trimmed.iter().take_while(|byte| **byte == b'#').count();
+    if !(1..=6).contains(&depth) {
+        return None;
+    }
+    let after = trimmed.get(depth..)?;
+    if !matches!(after.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let text = strip_closing_hashes_ascii(trim_ascii(after));
+    if text.is_empty() {
+        return None;
+    }
+    Some((depth, text))
+}
+
+fn typst_heading_ascii(line: &[u8]) -> Option<(usize, &[u8])> {
+    if matches!(line.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let depth = line.iter().take_while(|byte| **byte == b'=').count();
+    if !(1..=6).contains(&depth) {
+        return None;
+    }
+    let after = line.get(depth..)?;
+    if !matches!(after.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let text = trim_ascii(after);
+    if text.is_empty() {
+        return None;
+    }
+    Some((depth, text))
+}
+
+fn strip_closing_hashes_ascii(text: &[u8]) -> &[u8] {
+    let end = text
+        .iter()
+        .rposition(|byte| *byte != b'#')
+        .map_or(0, |index| index.saturating_add(1));
+    if end == text.len() {
+        return text;
+    }
+    let before = text.get(..end).unwrap_or(&[]);
+    if before.is_empty() || before.last().is_some_and(|byte| is_ascii_ws(*byte))
+    {
+        trim_ascii_end(before)
+    } else {
+        text
     }
 }
 
@@ -323,16 +777,16 @@ mod tests {
     use std::fs;
 
     use super::*;
-
     use crate::test_context;
 
     #[test]
     fn a_heading_setting_drops_its_marker() {
-        assert_eq!(normalize_section("  ## Todo  "), Some("Todo".to_owned()));
-        assert_eq!(normalize_section("= Later"), Some("Later".to_owned()));
-        assert_eq!(normalize_section("#hashtag"), Some("#hashtag".to_owned()));
-        assert_eq!(normalize_section("   "), None);
+        assert_eq!(normalized_section("  ## Todo  "), Some("Todo"));
+        assert_eq!(normalized_section("= Later"), Some("Later"));
+        assert_eq!(normalized_section("#hashtag"), Some("#hashtag"));
+        assert_eq!(normalized_section("   "), None);
     }
+
     #[test]
     fn plain_files_have_no_headings() {
         assert_eq!(
@@ -399,6 +853,17 @@ mod tests {
         assert_eq!(read(&path, None), State::Problem(Problem::Unreadable));
     }
 
+    #[test]
+    fn whitespace_crossing_a_chunk_boundary_keeps_its_indent() {
+        let directory = test_context::temp_dir();
+        let path = directory.join("note.typ");
+        fs::write(&path, "ab\n\n  = Todo\nx\n").expect("note");
+        let mut buffer = [0_u8; 3];
+        assert_eq!(
+            scan_with_buffer(&path, Some("Todo"), Kind::Typst, &mut buffer),
+            State::Problem(Problem::MissingHeading)
+        );
+    }
     #[test]
     fn resolve_expands_home_and_rejects_relative_paths() {
         assert_eq!(resolve("   "), Target::None);
