@@ -106,10 +106,6 @@ mod tests {
             prune_bridge(source).expect("pruned"),
             "local COLOR_ROLES = {\n  \"primary\",\n}\n"
         );
-    }
-
-    #[test]
-    fn prune_bridge_drops_a_retired_last_entry_without_a_comma() {
         let source = "roles = {\n  \"primary\",\n  \"outline\"\n}\n";
         assert_eq!(
             prune_bridge(source).expect("pruned"),
