@@ -9,16 +9,19 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use noctalia_rs::Op;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde_json::json;
+use std::time::Duration;
 
 use crate::note::{self, State};
 use crate::sync::lock;
+use noctalia_rs::Op;
+use notify::{
+    Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
+    Watcher,
+};
+use serde_json::json;
 
 /// The state key the generated bridge watches. `noctalia_rs` builds it from the
 /// plugin id, so it stays `inkbit.state` while the id is `dontblameme/inkbit`.
@@ -39,77 +42,95 @@ struct Watching {
 static WATCHING: Mutex<Option<Watching>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
 static SEEN: Mutex<Option<State>> = Mutex::new(None);
+/// Bumped on every accepted note event and every watch change, so a render
+/// can tell an unchanged note from a changed one without touching the disk.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The current generation of the watched note.
+#[must_use]
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+fn bump() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 /// Points the watcher at `path`. Returns false when watching failed and the
 /// widget will only refresh on its own events.
 #[must_use]
-pub fn configure(path: &Path, section: Option<String>) -> bool {
+pub fn configure(path: &Path, section: Option<&str>) -> bool {
     let mut watching = lock(&WATCHING);
     if let Some(current) =
         watching.as_mut().filter(|current| current.source == path)
     {
-        current.section = section;
+        if current.section.as_deref() != section {
+            current.section = section.map(str::to_owned);
+            bump();
+        }
         return true;
     }
     *watching = None;
+    drop(watching);
 
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let parent = resolved
         .parent()
         .unwrap_or_else(|| Path::new("/"))
         .to_path_buf();
+    bump();
     let Ok(watcher) = start(&parent) else {
         *lock(&WATCHER) = None;
         return false;
     };
     *lock(&WATCHER) = Some(watcher);
-    *watching = Some(Watching {
+    *lock(&WATCHING) = Some(Watching {
         source: path.to_path_buf(),
         path: resolved,
-        section,
+        section: section.map(str::to_owned),
     });
     true
 }
-
 /// Stops watching, used when no note is configured and on exit.
 pub fn stop() {
     *lock(&WATCHING) = None;
     *lock(&WATCHER) = None;
     *lock(&SEEN) = None;
+    bump();
 }
 
 /// Records the state that was last handled. Returns whether it changed.
 #[must_use]
-pub fn remember(state: &State) -> bool {
+pub fn remember(state: State) -> bool {
     let mut seen = lock(&SEEN);
-    if seen.as_ref() == Some(state) {
+    if *seen == Some(state) {
         return false;
     }
-    *seen = Some(state.clone());
+    *seen = Some(state);
     true
-}
-
-/// A value the host has not seen yet, used to make a state tick visible.
-#[must_use]
-pub fn tick() -> u64 {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn start(parent: &Path) -> notify::Result<RecommendedWatcher> {
     let (sender, receiver) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event| {
-        if about_the_note(&event) {
-            let _ = sender.send(());
-        }
-    })?;
+    let config = Config::default().with_event_kinds(
+        EventKindMask::CREATE
+            | EventKindMask::REMOVE
+            | EventKindMask::MODIFY_NAME
+            | EventKindMask::MODIFY_DATA
+            | EventKindMask::MODIFY_META,
+    );
+    let mut watcher = RecommendedWatcher::new(
+        move |event| {
+            if about_the_note(&event) {
+                bump();
+                let _ = sender.send(());
+            }
+        },
+        config,
+    )?;
     watcher.watch(parent, RecursiveMode::NonRecursive)?;
     thread::spawn(move || settle(&receiver));
     Ok(watcher)
 }
-
 /// Whether an event means the note has to be read again. A watcher error counts
 /// too: events may have been dropped and the state is no longer trustworthy.
 fn about_the_note(incoming: &notify::Result<Event>) -> bool {
@@ -139,8 +160,8 @@ fn settle(receiver: &Receiver<()>) {
             continue;
         };
         let state = note::read(&target.path, target.section.as_deref());
-        if remember(&state) {
-            emit(&Op::state(STATE_KEY, json!({ "tick": tick() })));
+        if remember(state) {
+            emit(&Op::state(STATE_KEY, json!({ "tick": generation() })));
         }
     }
 }
@@ -162,7 +183,7 @@ fn emit(op: &Op) {
 #[cfg(test)]
 #[must_use]
 pub fn seen() -> Option<State> {
-    lock(&SEEN).clone()
+    *lock(&SEEN)
 }
 
 #[cfg(test)]
@@ -184,7 +205,7 @@ mod tests {
         let path = directory.join("note.md");
         fs::write(&path, "").expect("empty note");
         assert!(configure(&path, None));
-        let _ = remember(&State::Empty);
+        let _ = remember(State::Empty);
 
         fs::write(&path, "text").expect("write");
 
@@ -210,7 +231,7 @@ mod tests {
         let path = directory.join("note.md");
         fs::write(&path, "").expect("empty note");
         assert!(configure(&path, None));
-        let _ = remember(&State::Content);
+        let _ = remember(State::Content);
 
         for text in ["one", "", "two", ""] {
             fs::write(&path, text).expect("write");
@@ -240,7 +261,7 @@ mod tests {
         let link = directory.join("link.md");
         symlink(&target, &link).expect("symlink");
         assert!(configure(&link, None));
-        let _ = remember(&State::Empty);
+        let _ = remember(State::Empty);
 
         fs::write(&target, "text").expect("write");
 
