@@ -276,3 +276,235 @@ mod tests {
         assert!(reached);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use std::thread;
+    use std::time::Duration;
+
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind};
+    use notify::{Event, EventKind};
+    use proptest::collection::vec;
+    use proptest::prelude::{Just, ProptestConfig};
+    use proptest::prop_assert;
+    use proptest::prop_assert_eq;
+    use proptest::prop_assume;
+    use proptest::prop_oneof;
+    use proptest::proptest;
+    use proptest::strategy::Strategy;
+
+    use super::*;
+    use crate::note::Problem;
+    use crate::test_context;
+
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_note() -> (RemoveOnDrop, PathBuf) {
+        let directory = test_context::temp_dir();
+        let cleanup = RemoveOnDrop(directory.clone());
+        let path = directory.join("note.md");
+        fs::write(&path, "").expect("fixture note");
+        (cleanup, path)
+    }
+
+    fn kind_of(index: u8) -> (EventKind, bool) {
+        match index {
+            0 => (EventKind::Access(AccessKind::Any), true),
+            1 => (EventKind::Create(CreateKind::Any), false),
+            2 => (EventKind::Modify(ModifyKind::Any), false),
+            3 => (EventKind::Remove(RemoveKind::Any), false),
+            _ => (EventKind::Any, false),
+        }
+    }
+
+    fn state_strategy() -> impl Strategy<Value = State> {
+        prop_oneof![
+            Just(State::Unset),
+            Just(State::Empty),
+            Just(State::Content),
+            Just(State::Problem(Problem::MissingFile)),
+            Just(State::Problem(Problem::MissingHeading)),
+            Just(State::Problem(Problem::NotAbsolute)),
+            Just(State::Problem(Problem::Unreadable)),
+        ]
+    }
+
+    fn section_strategy() -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            Just(None),
+            Just(Some("Todo".to_owned())),
+            Just(Some("Later".to_owned())),
+            Just(Some(String::new())),
+        ]
+    }
+
+    fn read_state(path: &Path, section: Option<&str>) -> State {
+        note::read(path, section)
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "waiting on a real file watcher"
+    )]
+    fn wait_for(wanted: State) -> bool {
+        for _ in 0..150 {
+            if seen() == Some(wanted) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn watcher_errors_and_note_events_are_the_ones_that_count(
+            case in (
+                0u8..5,
+                vec(prop_oneof![
+                    Just("note.md".to_owned()),
+                    Just("other.md".to_owned()),
+                    Just("deep/note.md".to_owned()),
+                    Just("sub/other.txt".to_owned()),
+                    Just(String::new()),
+                    Just(".".to_owned()),
+                ], 0..3),
+                0u8..2,
+                0u8..2,
+            )
+        ) {
+            let (kind_index, names, error_flag, watching_flag) = case;
+            let _guard = test_context::lock();
+            let (_cleanup, fixture_path) = fixture_note();
+            if watching_flag == 0 {
+                stop();
+            } else {
+                prop_assert!(configure(&fixture_path, None));
+            }
+            let (kind, is_access) = kind_of(kind_index);
+            let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+            let expected = if error_flag != 0 {
+                true
+            } else if watching_flag == 0 || is_access {
+                false
+            } else {
+                paths.iter().any(|path| path.file_name() == Some(OsStr::new("note.md")))
+            };
+            let incoming = if error_flag != 0 {
+                Err(notify::Error::generic("watch failed"))
+            } else {
+                let mut event = Event::new(kind);
+                event.paths = paths;
+                Ok(event)
+            };
+            prop_assert_eq!(about_the_note(&incoming), expected);
+            stop();
+        }
+
+        #[test]
+        fn remember_changes_only_when_the_state_does(
+            states in vec(state_strategy(), 0..12)
+        ) {
+            let _guard = test_context::lock();
+            stop();
+            let mut model: Option<State> = None;
+            for state in &states {
+                let changed = model.as_ref() != Some(state);
+                prop_assert_eq!(remember(*state), changed);
+                model = Some(*state);
+            }
+            stop();
+        }
+
+        #[test]
+        fn reconfiguring_the_same_note_only_updates_the_section(
+            case in (section_strategy(), section_strategy())
+        ) {
+            let (first, second) = case;
+            let _guard = test_context::lock();
+            let (_cleanup, fixture_path) = fixture_note();
+            stop();
+            prop_assert!(configure(&fixture_path, first.as_deref()));
+            prop_assert!(configure(&fixture_path, second.as_deref()));
+            let watching = lock(&WATCHING);
+            let installed = watching.as_ref().expect("watching installed");
+            prop_assert_eq!(&installed.source, &fixture_path);
+            prop_assert_eq!(&installed.section, &second);
+            drop(watching);
+            stop();
+        }
+
+        #[test]
+        fn a_failed_configure_installs_nothing_and_can_retry(
+            section in section_strategy()
+        ) {
+            let _guard = test_context::lock();
+            stop();
+            let directory = test_context::temp_dir();
+            let _cleanup = RemoveOnDrop(directory.clone());
+            let path = directory.join("missing/note.md");
+            let (_fixture_cleanup, fixture_path) = fixture_note();
+            let _ = remember(State::Content);
+            prop_assert!(configure(&fixture_path, None));
+            prop_assert!(!configure(&path, section.as_deref()));
+            prop_assert!(lock(&WATCHING).is_none());
+            prop_assert_eq!(seen(), Some(State::Content));
+            let parent = path.parent().expect("parent");
+            fs::create_dir_all(parent).expect("parent dir");
+            prop_assert!(configure(&path, section.as_deref()));
+            prop_assert!(lock(&WATCHING).is_some());
+            stop();
+        }
+
+        #[test]
+        fn a_burst_of_writes_publishes_the_settled_state(
+            case in (
+                vec(prop_oneof![
+                    Just(String::new()),
+                    Just("x\n".to_owned()),
+                    Just("## Todo\nx\n".to_owned()),
+                    Just("## Todo\n".to_owned()),
+                    Just("## Other\ny\n".to_owned()),
+                    Just("\n  \n".to_owned()),
+                ], 1..8),
+                0u8..2,
+            )
+        ) {
+            let (writes, section_flag) = case;
+            let _guard = test_context::lock();
+            stop();
+            let directory = test_context::temp_dir();
+            let _cleanup = RemoveOnDrop(directory.clone());
+            let path = directory.join("note.md");
+            fs::write(&path, "").expect("empty note");
+            let section = if section_flag == 0 {
+                None
+            } else {
+                Some("Todo".to_owned())
+            };
+            prop_assert!(configure(&path, section.as_deref()));
+            let initial = read_state(&path, section.as_deref());
+            let _ = remember(initial);
+            for text in &writes {
+                fs::write(&path, text).expect("write");
+            }
+            let settled = read_state(&path, section.as_deref());
+            prop_assume!(settled != initial);
+            let reached = wait_for(settled);
+            stop();
+            prop_assert!(reached);
+        }
+    }
+}

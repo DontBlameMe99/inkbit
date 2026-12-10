@@ -874,3 +874,209 @@ mod tests {
         assert!(matches!(resolve("/tmp/note.md"), Target::Path(_)));
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use proptest::collection::vec;
+    use proptest::prelude::{Just, ProptestConfig};
+    use proptest::prop_assert_eq;
+    use proptest::prop_oneof;
+    use proptest::proptest;
+    use proptest::strategy::Strategy;
+
+    use super::*;
+    use crate::test_context;
+
+    fn line_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just(" ".to_owned()),
+            Just("\t".to_owned()),
+            Just("x".to_owned()),
+            Just("buy milk".to_owned()),
+            Just("  indented".to_owned()),
+            Just("# Title".to_owned()),
+            Just("#Todo".to_owned()),
+            Just("## Todo".to_owned()),
+            Just("## todo".to_owned()),
+            Just("## Todo ##".to_owned()),
+            Just("## Later".to_owned()),
+            Just("### Nested".to_owned()),
+            Just("   ## Sub".to_owned()),
+            Just("    ## Code".to_owned()),
+            Just("####### Seven".to_owned()),
+            Just("= Todo".to_owned()),
+            Just("== Sub".to_owned()),
+            Just("=Todo".to_owned()),
+            Just("```".to_owned()),
+            Just("~~~".to_owned()),
+            Just("café".to_owned()),
+        ]
+    }
+
+    fn lines_strategy() -> impl Strategy<Value = Vec<String>> {
+        vec(line_strategy(), 0..14)
+    }
+
+    fn kind_strategy() -> impl Strategy<Value = Kind> {
+        prop_oneof![Just(Kind::Markdown), Just(Kind::Typst), Just(Kind::Plain),]
+    }
+
+    fn section_strategy() -> impl Strategy<Value = Option<String>> {
+        prop_oneof![
+            Just(None),
+            Just(Some("Todo".to_owned())),
+            Just(Some("todo".to_owned())),
+            Just(Some(" Nested ".to_owned())),
+            Just(Some("Later".to_owned())),
+            Just(Some("Missing".to_owned())),
+            Just(Some(String::new())),
+        ]
+    }
+
+    fn text_of(lines: &[String]) -> String {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
+
+    // The whole-file meaning of a note, written without early exit. The second
+    // value is the index of the line that settles the state, when one does.
+    fn oracle(
+        lines: &[String],
+        kind: Kind,
+        section: Option<&str>,
+    ) -> (State, Option<usize>) {
+        let wanted = section.map(str::trim).filter(|value| !value.is_empty());
+        wanted.map_or_else(
+            || whole_file_oracle(lines),
+            |name| section_oracle(lines, kind, name),
+        )
+    }
+
+    fn whole_file_oracle(lines: &[String]) -> (State, Option<usize>) {
+        lines
+            .iter()
+            .position(|line| !line.trim().is_empty())
+            .map_or((State::Empty, None), |index| (State::Content, Some(index)))
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "the section scan mirrors the production loop"
+    )]
+    fn section_oracle(
+        lines: &[String],
+        kind: Kind,
+        name: &str,
+    ) -> (State, Option<usize>) {
+        if !kind.markup() {
+            let settled = (!lines.is_empty()).then_some(0);
+            return (State::Problem(Problem::MissingHeading), settled);
+        }
+        let mut fence = false;
+        let mut target: Option<usize> = None;
+        for (index, line) in lines.iter().enumerate() {
+            if is_fence(line) {
+                fence = !fence;
+                continue;
+            }
+            let heading = if fence {
+                None
+            } else {
+                parse_heading(line, kind)
+            };
+            if let Some((depth, title)) = heading {
+                match target {
+                    Some(level) if depth <= level => {
+                        return (State::Empty, Some(index));
+                    }
+                    None if same_heading(title, name) => target = Some(depth),
+                    _ => {}
+                }
+                continue;
+            }
+            if target.is_some() && !line.trim().is_empty() {
+                return (State::Content, Some(index));
+            }
+        }
+        match target {
+            Some(_) => (State::Empty, None),
+            None => (State::Problem(Problem::MissingHeading), None),
+        }
+    }
+
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_note(
+        lines: &[String],
+        kind: Kind,
+        tail: &[u8],
+    ) -> (RemoveOnDrop, PathBuf) {
+        let directory = test_context::temp_dir();
+        let cleanup = RemoveOnDrop(directory.clone());
+        let extension = match kind {
+            Kind::Markdown => "md",
+            Kind::Typst => "typ",
+            Kind::Plain => "txt",
+        };
+        let path = directory.join(format!("note.{extension}"));
+        let mut bytes = text_of(lines).into_bytes();
+        bytes.extend_from_slice(tail);
+        fs::write(&path, bytes).expect("note");
+        (cleanup, path)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn presence_matches_the_whole_file_oracle(
+            case in (lines_strategy(), kind_strategy(), section_strategy())
+        ) {
+            let (lines, kind, section) = case;
+            let wanted = oracle(&lines, kind, section.as_deref()).0;
+            prop_assert_eq!(presence(&text_of(&lines), kind, section.as_deref()), wanted);
+        }
+
+        #[test]
+        fn read_matches_the_oracle_for_valid_files(
+            case in (lines_strategy(), kind_strategy(), section_strategy())
+        ) {
+            let (lines, kind, section) = case;
+            let (_cleanup, path) = write_note(&lines, kind, b"");
+            let wanted = oracle(&lines, kind, section.as_deref()).0;
+            prop_assert_eq!(read(&path, section.as_deref()), wanted);
+        }
+
+        #[test]
+        fn read_stops_before_invalid_utf8_once_settled(
+            case in (lines_strategy(), kind_strategy(), section_strategy())
+        ) {
+            let (lines, kind, section) = case;
+            let (wanted, settled) = oracle(&lines, kind, section.as_deref());
+            let kept_count = settled.map_or(lines.len(), |index| index.saturating_add(1));
+            let kept = lines.get(..kept_count).expect("kept lines");
+            let (_cleanup, path) = write_note(kept, kind, b"\xff\xfe not utf8\n");
+            let expected = if settled.is_some() {
+                wanted
+            } else {
+                State::Problem(Problem::Unreadable)
+            };
+            prop_assert_eq!(read(&path, section.as_deref()), expected);
+        }
+
+    }
+}
