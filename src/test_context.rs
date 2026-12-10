@@ -6,6 +6,8 @@ use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use noctalia_rs::compat::Parts;
+
 use crate::lock as lock_state;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -29,7 +31,7 @@ pub fn temp_dir() -> PathBuf {
 
 pub fn context(event: &str, config: serde_json::Value) -> noctalia_rs::Context {
     noctalia_rs::Context::new(
-        noctalia_rs::Parts {
+        Parts {
             entry: "test".to_owned(),
             event: event.to_owned(),
             payload: serde_json::json!({}),
