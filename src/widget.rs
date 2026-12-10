@@ -628,3 +628,158 @@ mod tests {
         reset();
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use noctalia_rs::Op;
+    use proptest::prelude::{Just, ProptestConfig};
+    use proptest::prop_assert;
+    use proptest::prop_assert_eq;
+    use proptest::prop_oneof;
+    use proptest::proptest;
+    use proptest::strategy::Strategy;
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_context;
+
+    fn context_for(
+        request: (&str, &str),
+        heading: &str,
+        hide: bool,
+    ) -> Context {
+        let (event, raw_path) = request;
+        test_context::context(
+            event,
+            json!({
+                "path": raw_path,
+                "glyph": "note",
+                "hide_when_empty": hide,
+                "heading": heading,
+            }),
+            json!({}),
+            json!({}),
+        )
+    }
+
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "collecting the interval from the ops"
+    )]
+    fn intervals(ops: &[Op]) -> Vec<u64> {
+        ops.iter()
+            .filter_map(|op| {
+                if let Op::SetInterval { ms } = op {
+                    Some(*ms)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn content_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just("x\n".to_owned()),
+            Just("## Todo\nx\n".to_owned()),
+            Just("## Todo\n".to_owned()),
+            Just("## Other\ny\n".to_owned()),
+            Just("\n\n".to_owned()),
+        ]
+    }
+
+    fn heading_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            Just("Todo".to_owned()),
+            Just("Later".to_owned()),
+        ]
+    }
+
+    // Sets up the note for one variant and returns the configured raw path.
+    // Variants: 0 file present, 1 file missing, 2 parent missing, 3 unset,
+    // 4 relative. Only variant 2 fails to watch.
+    fn prepare(variant: u8, root: &Path, content: &str) -> String {
+        let later = root.join("later");
+        let note = later.join("note.md");
+        match variant {
+            0 => {
+                fs::create_dir_all(&later).expect("note dir");
+                fs::write(&note, content).expect("note");
+                note.to_str().expect("utf8 path").to_owned()
+            }
+            1 => {
+                fs::create_dir_all(&later).expect("note dir");
+                note.to_str().expect("utf8 path").to_owned()
+            }
+            2 => note.to_str().expect("utf8 path").to_owned(),
+            3 => String::new(),
+            _ => "relative.md".to_owned(),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn an_unchanged_render_is_quiet_and_a_config_change_is_not(
+            case in (0u8..5, content_strategy(), heading_strategy(), 0u8..2)
+        ) {
+            let (variant, content, heading, hide_flag) = case;
+            let _guard = test_context::lock();
+            reset();
+            let root = test_context::temp_dir();
+            let raw_path = prepare(variant, &root, &content);
+            let hide = hide_flag != 0;
+            let expected = if variant == 2 {
+                RETRY_INTERVAL_MS
+            } else {
+                IDLE_INTERVAL_MS
+            };
+            let ctx = context_for(("render", &raw_path), &heading, hide);
+            let first = update(&ctx).expect("first render");
+            prop_assert!(!first.is_empty());
+            prop_assert_eq!(intervals(&first), vec![expected]);
+            prop_assert!(update(&ctx).expect("second render").is_empty());
+            let forced = context_for(("config_changed", &raw_path), &heading, hide);
+            let forced_ops = update(&forced).expect("config render");
+            prop_assert!(!forced_ops.is_empty());
+            prop_assert_eq!(intervals(&forced_ops), vec![expected]);
+            prop_assert!(update(&ctx).expect("third render").is_empty());
+            reset();
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn a_failed_watch_retries_and_then_parks_at_the_idle_interval(
+            case in (heading_strategy(), 0u8..2, 0u8..2, content_strategy())
+        ) {
+            let (heading, hide_flag, create_flag, content) = case;
+            let _guard = test_context::lock();
+            reset();
+            let root = test_context::temp_dir();
+            let later = root.join("later");
+            let note = later.join("note.md");
+            let raw_path = note.to_str().expect("utf8 path").to_owned();
+            let hide = hide_flag != 0;
+            let ctx = context_for(("render", &raw_path), &heading, hide);
+            let first = update(&ctx).expect("first render");
+            prop_assert!(!first.is_empty());
+            prop_assert_eq!(intervals(&first), vec![RETRY_INTERVAL_MS]);
+            fs::create_dir_all(&later).expect("note dir");
+            if create_flag != 0 {
+                fs::write(&note, &content).expect("note");
+            }
+            let second = update(&ctx).expect("retry render");
+            prop_assert!(!second.is_empty());
+            prop_assert_eq!(intervals(&second), vec![IDLE_INTERVAL_MS]);
+            prop_assert!(update(&ctx).expect("third render").is_empty());
+            reset();
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
