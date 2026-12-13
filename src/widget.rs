@@ -15,7 +15,7 @@ use noctalia_rs::{Context, Op, Result, ui};
 use serde_json::{Value, json};
 
 use crate::lock;
-use crate::note::{self, Problem, State, Target, TargetRef};
+use crate::note::{self, Problem, State, TargetRef};
 use crate::watch;
 
 const DEFAULT_GLYPH: &str = "note";
@@ -29,15 +29,13 @@ const RETRY_INTERVAL_MS: u64 = 30_000;
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "shown and watch_failed say different things about the bar"
+    reason = "watch_failed and hide_empty say different things about the bar"
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Drawn {
     state: State,
     glyph: String,
-    visible: bool,
     heading: Option<String>,
-    file_name: String,
     color: String,
     watch_failed: bool,
     source: String,
@@ -71,18 +69,18 @@ pub fn update(ctx: &Context) -> Result<Vec<Op>> {
 fn open_note(ctx: &Context) -> Vec<Op> {
     let raw = ctx.config_str("path").unwrap_or_default();
     let command = ctx.config_str("open_command").unwrap_or_default();
-    match note::resolve(&raw) {
-        Target::Path(path) => {
-            if launch(&command, &path) {
-                Vec::new()
-            } else {
-                vec![Op::log_static("inkbit: could not run the open command")]
-            }
-        }
-        Target::None => Vec::new(),
-        Target::NotAbsolute(_) => {
-            vec![Op::log_static("inkbit: the note path must be absolute")]
-        }
+    let target = note::resolve_ref(&raw);
+    if let Some(path) = target.path() {
+        return if launch(&command, path) {
+            Vec::new()
+        } else {
+            vec![Op::log_static("inkbit: could not run the open command")]
+        };
+    }
+    if matches!(target, TargetRef::NotAbsolute(_)) {
+        vec![Op::log_static("inkbit: the note path must be absolute")]
+    } else {
+        Vec::new()
     }
 }
 
@@ -131,17 +129,10 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
 
     let target = note::resolve_ref(raw);
     let (state, watch_failed, generation) = observe(&target, heading);
-    let visible = match &state {
-        State::Unset => false,
-        State::Empty => !hide_empty,
-        State::Content | State::Problem(_) => true,
-    };
     let drawn = Drawn {
         state,
         glyph: glyph.to_owned(),
-        visible,
         heading: heading.map(str::to_owned),
-        file_name: target_file_name(&target),
         color: state_color(ctx, state),
         watch_failed,
         source: raw.trim().to_owned(),
@@ -149,23 +140,18 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         generation,
     };
 
-    let mut cache = lock(&DRAWN);
-    if !force && cache.as_ref().is_some_and(|cached| same(cached, &drawn)) {
-        if let Some(cached) = cache.as_mut() {
-            cached.generation = drawn.generation;
-        }
-        let interval = if drawn.watch_failed {
-            RETRY_INTERVAL_MS
-        } else {
-            IDLE_INTERVAL_MS
-        };
-        return vec![Op::set_interval(interval)];
-    }
     let interval = if drawn.watch_failed {
         RETRY_INTERVAL_MS
     } else {
         IDLE_INTERVAL_MS
     };
+    let mut cache = lock(&DRAWN);
+    if !force && cache.as_ref().is_some_and(|cached| same(cached, &drawn)) {
+        if let Some(cached) = cache.as_mut() {
+            cached.generation = drawn.generation;
+        }
+        return vec![Op::set_interval(interval)];
+    }
     let mut ops = vec![Op::set_interval(interval)];
     ops.extend(bar_ops(ctx, &drawn));
     if drawn.watch_failed {
@@ -183,32 +169,21 @@ fn observe(
     target: &TargetRef<'_>,
     heading: Option<&str>,
 ) -> (State, bool, u64) {
-    match target {
-        TargetRef::None => {
-            watch::stop();
-            (State::Unset, false, watch::generation())
-        }
-        TargetRef::NotAbsolute(_) => {
-            watch::stop();
-            (
-                State::Problem(Problem::NotAbsolute),
-                false,
-                watch::generation(),
-            )
-        }
-        TargetRef::Path(_) | TargetRef::Owned(_) => {
-            let Some(path) = target.path() else {
-                return (State::Unset, false, watch::generation());
-            };
-            let watching = watch::configure(path, heading);
-            let generation = watch::generation();
-            let state = note::read(path, heading);
-            let _ = watch::remember(state);
-            (state, !watching, generation)
-        }
-    }
+    let Some(path) = target.path() else {
+        watch::stop();
+        let state = if matches!(target, TargetRef::NotAbsolute(_)) {
+            State::Problem(Problem::NotAbsolute)
+        } else {
+            State::Unset
+        };
+        return (state, false, watch::generation());
+    };
+    let watching = watch::configure(path, heading);
+    let generation = watch::generation();
+    let state = note::read(path, heading);
+    let _ = watch::remember(state);
+    (state, !watching, generation)
 }
-
 /// Whether the last drawn frame still matches this render, checked against
 /// borrowed config values so an unchanged render allocates nothing. The
 /// watch generation covers file changes, so no disk access happens here.
@@ -235,9 +210,7 @@ fn unchanged(
 fn same(left: &Drawn, right: &Drawn) -> bool {
     left.state == right.state
         && left.glyph == right.glyph
-        && left.visible == right.visible
         && left.heading == right.heading
-        && left.file_name == right.file_name
         && left.color == right.color
         && left.watch_failed == right.watch_failed
         && left.source == right.source
@@ -245,22 +218,22 @@ fn same(left: &Drawn, right: &Drawn) -> bool {
 }
 
 fn color_matches(ctx: &Context, color: &str, state: State) -> bool {
-    let (key, fallback) = match state {
-        State::Content => ("content_color", "primary"),
-        State::Empty | State::Unset => ("empty_color", "on_surface_variant"),
-        State::Problem(_) => ("error_color", "error"),
-    };
+    let (key, fallback) = state_color_key(state);
     let configured = ctx.config_str(key);
-    let value = configured
+    configured
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(fallback);
-    color == value
+        .unwrap_or(fallback)
+        == color
 }
-
 fn bar_ops(ctx: &Context, drawn: &Drawn) -> Vec<Op> {
-    if !drawn.visible {
+    let visible = match drawn.state {
+        State::Unset => false,
+        State::Empty => !drawn.hide_empty,
+        State::Content | State::Problem(_) => true,
+    };
+    if !visible {
         return vec![
             Op::BarVisible { visible: false },
             Op::BarTooltip { value: Value::Null },
@@ -292,14 +265,17 @@ fn setting_or(ctx: &Context, key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn state_color(ctx: &Context, state: State) -> String {
+const fn state_color_key(state: State) -> (&'static str, &'static str) {
     match state {
-        State::Content => setting_or(ctx, "content_color", "primary"),
-        State::Empty | State::Unset => {
-            setting_or(ctx, "empty_color", "on_surface_variant")
-        }
-        State::Problem(_) => setting_or(ctx, "error_color", "error"),
+        State::Content => ("content_color", "primary"),
+        State::Empty | State::Unset => ("empty_color", "on_surface_variant"),
+        State::Problem(_) => ("error_color", "error"),
     }
+}
+
+fn state_color(ctx: &Context, state: State) -> String {
+    let (key, fallback) = state_color_key(state);
+    setting_or(ctx, key, fallback)
 }
 
 fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
@@ -307,11 +283,10 @@ fn tooltip(ctx: &Context, drawn: &Drawn) -> Value {
     let mut row = |key: String, value: String| {
         rows.push(json!({ "key": key, "value": value }));
     };
-    if !drawn.file_name.is_empty() {
-        row(
-            drawn.file_name.clone(),
-            ctx.tr(status_key(drawn.state), &[]),
-        );
+    let target = note::resolve_ref(&drawn.source);
+    let file_name = target_file_name(&target);
+    if !file_name.is_empty() {
+        row(file_name, ctx.tr(status_key(drawn.state), &[]));
     }
     if let Some(heading) = &drawn.heading {
         row(ctx.tr("tooltip.heading", &[]), heading.clone());

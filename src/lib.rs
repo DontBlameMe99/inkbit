@@ -39,18 +39,18 @@ pub(crate) fn build_plugin() -> Plugin {
 }
 #[must_use = "the exit code must be returned to the caller"]
 pub fn run() -> ExitCode {
-    if env::args().nth(1).as_deref() == Some("emit")
-        && env::args().nth(4).is_some()
-    {
+    let args: Vec<String> = env::args().take(5).collect();
+    let emit = args.get(1).map(String::as_str) == Some("emit");
+    if emit && args.get(4).is_some() {
         eprintln!("noctalia: emit takes a target directory and a helper name");
         return ExitCode::FAILURE;
     }
     let code = noctalia_rs::run(&build_plugin());
     if code == ExitCode::SUCCESS
-        && env::args().nth(1).as_deref() == Some("emit")
-        && let Some(dir) = env::args().nth(2)
+        && emit
+        && let Some(dir) = args.get(2)
         && let Err(error) =
-            prune_bridge_file(&Path::new(&dir).join("lib/bridge.luau"))
+            prune_bridge_file(&Path::new(dir).join("lib/bridge.luau"))
     {
         eprintln!("noctalia: {error}");
         return ExitCode::FAILURE;
@@ -73,13 +73,13 @@ fn prune_bridge_file(path: &Path) -> io::Result<()> {
 }
 
 fn prune_bridge(source: &str) -> io::Result<String> {
-    let mut fixed = String::new();
+    let mut fixed = String::with_capacity(source.len());
     for line in source.lines() {
         let trimmed = line.trim();
-        if RETIRED.iter().any(|role| {
-            trimmed == format!("\"{role}\",")
-                || trimmed == format!("\"{role}\"")
-        }) {
+        let role = trimmed.strip_prefix('"').and_then(|rest| {
+            rest.strip_suffix("\",").or_else(|| rest.strip_suffix('"'))
+        });
+        if role.is_some_and(|candidate| RETIRED.contains(&candidate)) {
             continue;
         }
         fixed.push_str(line);

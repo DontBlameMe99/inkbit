@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::lock;
-use crate::note::{self, Kind, State};
+use crate::note::{self, Kind, State, identity};
 use noctalia_rs::Op;
 use notify::{
     Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode,
@@ -62,6 +61,13 @@ pub fn generation() -> u64 {
 fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
+
+fn update_section(current: &mut Watching, section: Option<&str>) {
+    if current.section.as_deref() != section {
+        current.section = section.map(str::to_owned);
+        bump();
+    }
+}
 /// Points the watcher at `path`. Returns false when watching failed and the
 /// widget will only refresh on its own events.
 ///
@@ -93,21 +99,12 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
             && current.path == resolved
             && current.parent_id == parent_id
     });
-    if unchanged {
-        if let Some(current) = watching.as_mut() {
-            if current.section.as_deref() != section {
-                current.section = section.map(str::to_owned);
-                bump();
-            }
-            current.target_id = identity(&resolved);
-        }
-        return true;
-    }
     // The target is gone. Keeping the current watch is only right when the
     // symlink still points at the current target and its parent directory
     // is still the same inode. A repointed link or a replaced parent falls
     // through and rewatches the intended path instead of parking forever.
-    let reuse = canonical.is_none()
+    let reuse = !unchanged
+        && canonical.is_none()
         && watching.as_ref().is_some_and(|current| {
             current.source == path
                 && intended.as_deref() == Some(current.path.as_path())
@@ -115,14 +112,13 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
                     current.path.parent().unwrap_or_else(|| Path::new("/")),
                 ) == current.parent_id
         });
-    if reuse {
+    if unchanged || reuse {
         if let Some(current) = watching.as_mut() {
-            if current.section.as_deref() != section {
-                current.section = section.map(str::to_owned);
-                bump();
-            }
-            // The target is deleted, so its old inode identity is stale.
-            current.target_id = None;
+            update_section(current, section);
+            // On the reuse path the target is deleted, so its old inode
+            // identity is stale.
+            current.target_id =
+                if unchanged { identity(&resolved) } else { None };
         }
         return true;
     }
@@ -144,12 +140,6 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
         target_id: identity(&resolved),
     });
     true
-}
-
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    fs::metadata(path)
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// The path a symlink at `source` points at, resolved lexically against
