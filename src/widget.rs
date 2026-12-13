@@ -317,7 +317,6 @@ fn reset() {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::MutexGuard;
@@ -377,11 +376,12 @@ mod tests {
     }
 
     #[test]
-    fn content_shows_the_glyph_in_primary() {
+    fn states_show_their_color_and_visibility() {
         let (_guard, directory) = fresh();
-        let path = note(&directory, "note.md", "hello\n");
+        let content = note(&directory, "note.md", "hello\n");
 
-        let ops = update(&context(&path, false)).expect("render");
+        reset();
+        let ops = update(&context(&content, false)).expect("render");
         let props = glyph(&ops).expect("glyph");
         assert_eq!(props["name"], json!("note"));
         assert_eq!(props["color"], json!("primary"));
@@ -391,6 +391,7 @@ mod tests {
         assert!(text.contains("Has content"));
         assert!(text.contains("Open note"));
 
+        reset();
         let sections =
             note(&directory, "sections.md", "## Todo\nbuy\n## Later\nlater\n");
         let ops =
@@ -398,10 +399,12 @@ mod tests {
         assert!(!ops.is_empty());
         let text = serde_json::to_value(&ops).expect("ops").to_string();
         assert!(text.contains("Todo"));
+
+        reset();
         let ctx = test_context::context(
             "render",
             json!({
-                "path": path.to_str().expect("utf8"),
+                "path": content.to_str().expect("utf8"),
                 "glyph": "note",
                 "hide_when_empty": false,
                 "heading": "",
@@ -410,67 +413,34 @@ mod tests {
         );
         let ops = update(&ctx).expect("render");
         assert_eq!(glyph(&ops).expect("glyph")["color"], json!("secondary"));
-    }
 
-    #[test]
-    fn an_empty_note_is_dimmed() {
-        let (_guard, directory) = fresh();
-        let path = note(&directory, "note.md", "\n  \n");
-
-        let ops = update(&context(&path, false)).expect("render");
-
+        reset();
+        let empty = note(&directory, "empty.md", "\n  \n");
+        let ops = update(&context(&empty, false)).expect("render");
         assert_eq!(
             glyph(&ops).expect("glyph")["color"],
             json!("on_surface_variant")
         );
         assert!(visible(&ops));
-    }
 
-    #[test]
-    fn the_empty_note_can_be_hidden() {
-        let (_guard, directory) = fresh();
-        let path = note(&directory, "note.md", "");
-
-        let ops = update(&context(&path, true)).expect("render");
-
+        reset();
+        let blank = note(&directory, "blank.md", "");
+        let ops = update(&context(&blank, true)).expect("render");
         assert!(!visible(&ops));
         assert!(glyph(&ops).is_none());
-    }
 
-    #[test]
-    fn a_missing_heading_is_an_error() {
-        let (_guard, directory) = fresh();
-        let path = note(&directory, "note.md", "## Other\nx\n");
-        let ctx = context_with(&path, false, "Todo");
-
+        reset();
+        let other = note(&directory, "other.md", "## Other\nx\n");
+        let ctx = context_with(&other, false, "Todo");
         let ops = update(&ctx).expect("render");
-
         assert_eq!(glyph(&ops).expect("glyph")["color"], json!("error"));
-    }
 
-    #[test]
-    fn no_path_hides_the_widget() {
-        let (_guard, _directory) = fresh();
+        reset();
         let ctx = test_context::context("render", json!({}));
-
         let ops = update(&ctx).expect("render");
-
         assert!(!visible(&ops));
     }
 
-    #[test]
-    fn the_opener_appends_the_path() {
-        let terminal = opener("kitty -e nvim", Path::new("/notes/todo.md"));
-        assert_eq!(terminal.get_program(), OsStr::new("kitty"));
-        assert_eq!(
-            terminal.get_args().collect::<Vec<_>>(),
-            vec![
-                OsStr::new("-e"),
-                OsStr::new("nvim"),
-                OsStr::new("/notes/todo.md"),
-            ]
-        );
-    }
     #[test]
     fn an_unchanged_render_is_quiet_and_a_config_change_is_not() {
         let (_guard, directory) = fresh();

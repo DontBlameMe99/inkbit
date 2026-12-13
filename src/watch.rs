@@ -324,6 +324,7 @@ mod tests {
             false
         })
     }
+
     #[test]
     fn a_repointed_symlink_is_noticed() {
         let _guard = test_context::lock();
@@ -376,13 +377,18 @@ mod tests {
     }
 
     #[test]
-    fn a_recreated_cross_directory_target_is_noticed() {
+    fn a_gone_target_is_noticed_again_after_reconfigure() {
         let _guard = test_context::lock();
         let directory = test_context::temp_dir();
         let link_dir = directory.join("links");
         let target_dir = directory.join("targets");
-        fs::create_dir_all(&link_dir).expect("link dir");
-        fs::create_dir_all(&target_dir).expect("target dir");
+        let first_dir = directory.join("first");
+        let second_dir = directory.join("second");
+        for dir in [&link_dir, &target_dir, &first_dir, &second_dir] {
+            fs::create_dir_all(dir).expect("dirs");
+        }
+
+        // A deleted cross-directory target that comes back.
         let target = target_dir.join("real.md");
         fs::write(&target, "text").expect("target");
         let link = link_dir.join("link.md");
@@ -401,22 +407,12 @@ mod tests {
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached);
-    }
+        assert!(reached, "recreated target");
 
-    #[test]
-    fn a_repoint_to_a_missing_target_rewatches_the_new_directory() {
-        let _guard = test_context::lock();
-        let directory = test_context::temp_dir();
-        let link_dir = directory.join("links");
-        let first_dir = directory.join("first");
-        let second_dir = directory.join("second");
-        for dir in [&link_dir, &first_dir, &second_dir] {
-            fs::create_dir_all(dir).expect("dirs");
-        }
+        // A repoint to a missing target in another directory.
         let first = first_dir.join("real.md");
         fs::write(&first, "text").expect("first target");
-        let link = link_dir.join("link.md");
+        let link = link_dir.join("link2.md");
         symlink(&first, &link).expect("symlink");
         assert!(configure(&link, None));
         let _ = remember(State::Content);
@@ -427,39 +423,38 @@ mod tests {
         let second = second_dir.join("other.md");
         fs::remove_file(&link).expect("unlink");
         symlink(&second, &link).expect("repoint");
+        let gone = wait_for(State::Problem(Problem::MissingFile));
+        assert!(gone, "settle should notice the repoint");
         assert!(configure(&link, None));
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&second, "").expect("create second target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached);
-    }
+        assert!(reached, "repointed target");
 
-    #[test]
-    fn a_replaced_target_parent_is_rewatched_after_recreation() {
-        let _guard = test_context::lock();
-        let directory = test_context::temp_dir();
-        let target_dir = directory.join("targets");
-        fs::create_dir_all(&target_dir).expect("target dir");
-        let target = target_dir.join("note.md");
+        // A replaced target parent, recreated before the next configure.
+        let parent_dir = directory.join("parent");
+        fs::create_dir(&parent_dir).expect("parent dir");
+        let target = parent_dir.join("note.md");
         fs::write(&target, "text").expect("target");
         assert!(configure(&target, None));
         let _ = remember(State::Content);
 
-        // Replace the parent directory and delete the target inside it
-        // before the next configure.
         fs::remove_file(&target).expect("delete target");
-        fs::remove_dir(&target_dir).expect("remove parent");
-        fs::create_dir(&target_dir).expect("recreate parent");
+        fs::remove_dir(&parent_dir).expect("remove parent");
+        fs::create_dir(&parent_dir).expect("recreate parent");
+        let gone = wait_for(State::Problem(Problem::MissingFile));
+        assert!(gone, "settle should notice the deletion");
         assert!(configure(&target, None));
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached);
+        assert!(reached, "replaced parent");
     }
+
     #[test]
     fn only_watch_errors_and_note_events_trigger_a_rescan() {
         use notify::Event;
@@ -490,23 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn reconfiguring_the_same_note_only_updates_the_section() {
-        let _guard = test_context::lock();
-        let directory = test_context::temp_dir();
-        let path = directory.join("note.md");
-        fs::write(&path, "").expect("note");
-        stop();
-        assert!(configure(&path, None));
-        assert!(configure(&path, Some("Todo")));
-        let watching = lock(&WATCHING);
-        let installed = watching.as_ref().expect("watching installed");
-        assert_eq!(installed.source, path);
-        assert_eq!(installed.section.as_deref(), Some("Todo"));
-        drop(watching);
-        stop();
-    }
-
-    #[test]
     fn a_failed_configure_installs_nothing_and_can_retry() {
         let _guard = test_context::lock();
         stop();
@@ -523,6 +501,13 @@ mod tests {
         fs::create_dir_all(parent).expect("parent dir");
         assert!(configure(&missing, None));
         assert!(lock(&WATCHING).is_some());
+        // Reconfiguring the same note only updates the section.
+        assert!(configure(&missing, Some("Todo")));
+        let watching = lock(&WATCHING);
+        let installed = watching.as_ref().expect("watching installed");
+        assert_eq!(installed.source, missing);
+        assert_eq!(installed.section.as_deref(), Some("Todo"));
+        drop(watching);
         stop();
     }
 }
