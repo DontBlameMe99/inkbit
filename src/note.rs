@@ -658,7 +658,7 @@ mod tests {
     use crate::test_context;
 
     #[test]
-    fn a_heading_setting_drops_its_marker() {
+    fn heading_settings_and_paths_resolve() {
         assert_eq!(normalized_section("  ## Todo  "), Some("Todo"));
         assert_eq!(normalized_section("= Later"), Some("Later"));
         assert_eq!(normalized_section("#hashtag"), Some("#hashtag"));
@@ -666,26 +666,14 @@ mod tests {
         assert_eq!(normalized_section("   "), None);
         assert_eq!(normalized_section("##"), None);
         assert_eq!(normalized_section("="), None);
-    }
-
-    #[test]
-    fn an_empty_section_is_empty() {
-        let text = "## Todo\n\n## Later\nx\n";
-        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
-        let text = "## Todo\n### Nested\n";
-        assert_eq!(presence(text, Kind::Markdown, Some("Todo")), State::Empty);
+        assert_eq!(resolve_ref("notes.md"), TargetRef::NotAbsolute("notes.md"));
+        assert!(matches!(resolve_ref("/tmp/note.md"), TargetRef::Path(_)));
+        assert_eq!(usable_home(Some(OsString::from(""))), None);
+        assert_eq!(usable_home(Some(OsString::from("relative"))), None);
+        assert_eq!(usable_home(None), None);
         assert_eq!(
-            presence("# Title\n", Kind::Plain, Some("Title")),
-            State::Problem(Problem::MissingHeading)
-        );
-        let text = "## Todo\n\ntext\n\n### Nested\n\nmore\n\n## Later\nx\n";
-        assert_eq!(
-            presence(text, Kind::Markdown, Some("Nested")),
-            State::Content
-        );
-        assert_eq!(
-            presence("## Other\nx\n", Kind::Markdown, Some("Todo")),
-            State::Problem(Problem::MissingHeading)
+            usable_home(Some(OsString::from("/home/test"))),
+            Some(OsString::from("/home/test"))
         );
     }
 
@@ -709,134 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_crossing_a_chunk_boundary_keeps_its_indent() {
-        let directory = test_context::temp_dir();
-        let path = directory.join("note.typ");
-        fs::write(&path, "ab\n\n  = Todo\nx\n").expect("note");
-        let mut buffer = [0_u8; 3];
-        assert_eq!(
-            scan_with_buffer(&path, Some("Todo"), Kind::Typst, &mut buffer),
-            State::Problem(Problem::MissingHeading)
-        );
-    }
-
-    #[test]
-    fn resolve_rejects_relative_paths_and_bad_homes() {
-        assert_eq!(resolve_ref("notes.md"), TargetRef::NotAbsolute("notes.md"));
-        assert!(matches!(resolve_ref("/tmp/note.md"), TargetRef::Path(_)));
-        assert_eq!(usable_home(Some(OsString::from(""))), None);
-        assert_eq!(usable_home(Some(OsString::from("relative"))), None);
-        assert_eq!(usable_home(None), None);
-        assert_eq!(
-            usable_home(Some(OsString::from("/home/test"))),
-            Some(OsString::from("/home/test"))
-        );
-    }
-
-    #[test]
-    fn a_bom_does_not_hide_the_first_heading() {
-        assert_eq!(
-            presence("\u{feff}## Todo\nx\n", Kind::Markdown, Some("Todo")),
-            State::Content
-        );
-        assert_eq!(presence("\u{feff}\n", Kind::Plain, None), State::Empty);
-        let directory = test_context::temp_dir();
-        let path = directory.join("note.md");
-        fs::write(&path, b"\xef\xbb\xbf## Todo\nx\n").expect("note");
-        assert_eq!(read(&path, Some("Todo")), State::Content);
-    }
-
-    #[test]
-    fn an_empty_heading_ends_a_section() {
-        assert_eq!(
-            presence("## Todo\n#\n", Kind::Markdown, Some("Todo")),
-            State::Empty
-        );
-        assert_eq!(
-            presence("## Todo\n# ##\nx\n", Kind::Markdown, Some("Todo")),
-            State::Empty
-        );
-    }
-
-    #[test]
-    fn fences_close_only_on_the_same_marker() {
-        assert_eq!(
-            presence(
-                "````\n```\n## Todo\n````\nx\n",
-                Kind::Markdown,
-                Some("Todo")
-            ),
-            State::Problem(Problem::MissingHeading)
-        );
-        assert_eq!(
-            presence("```\n~~~\n## Todo\nx\n", Kind::Markdown, Some("Todo")),
-            State::Problem(Problem::MissingHeading)
-        );
-        assert_eq!(
-            presence(
-                "```\n```rust\n## Todo\nx\n",
-                Kind::Markdown,
-                Some("Todo")
-            ),
-            State::Problem(Problem::MissingHeading)
-        );
-        assert_eq!(
-            presence("```x```\n## Todo\nx\n", Kind::Markdown, Some("Todo")),
-            State::Content
-        );
-    }
-
-    #[test]
-    fn matching_folds_case_and_space() {
-        assert_eq!(
-            presence("## Todo  List\nx\n", Kind::Markdown, Some("Todo List")),
-            State::Content
-        );
-        assert_eq!(
-            presence("## Straße\nx\n", Kind::Markdown, Some("STRASSE")),
-            State::Content
-        );
-    }
-
-    #[test]
-    fn read_from_disk_follows_the_same_rules() {
-        let directory = test_context::temp_dir();
-        let cases = [
-            (
-                "fenced.md",
-                "```\n## Todo\nx\n",
-                Some("Todo"),
-                State::Problem(Problem::MissingHeading),
-            ),
-            ("closed.md", "## Todo ##\nx\n", Some("Todo"), State::Content),
-            (
-                "empty-heading.md",
-                "## Todo\n#\n",
-                Some("Todo"),
-                State::Empty,
-            ),
-            (
-                "nested.md",
-                "## Todo\n### Nested\nx\n",
-                Some("Nested"),
-                State::Content,
-            ),
-            (
-                "deep.typ",
-                "======= Todo\nx\n",
-                Some("Todo"),
-                State::Content,
-            ),
-        ];
-        for (name, text, section, expected) in cases {
-            let path = directory.join(name);
-            fs::write(&path, text).expect("note");
-            assert_eq!(read(&path, section), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn setext_and_line_endings_corpus() {
+    fn heading_corpus() {
         use Kind::{Markdown as M, Plain as P, Typst as T};
         use State::{Content, Empty};
         let missing = State::Problem(Problem::MissingHeading);
@@ -849,6 +710,7 @@ mod tests {
         check("Todo\n=\nx\n", M, Some("Todo"), Content);
         check("Todo\n-\nx\n", M, Some("Todo"), Content);
         check("Todo\n===\n", M, Some("Todo"), Empty);
+        check("Todo\n---\n", M, Some("Todo"), Empty);
         check("  Todo\n  ===   \nx\n", M, Some("Todo"), Content);
         check("Text before\n\nTodo\n---\nx\n", M, Some("Todo"), Content);
         check("## Todo\nLater\n---\nx\n", M, Some("Todo"), Empty);
@@ -867,7 +729,6 @@ mod tests {
         check("Todo\n===\nx\n", T, Some("Todo"), missing);
         check("Todo\n===\nx\n", P, Some("Todo"), missing);
         check("== Todo\n= Later\nx\n", T, Some("Todo"), Empty);
-        check("= Todo\rx\r", T, Some("Todo"), Content);
         check(
             "```\nTodo\n===\nx\n```\nTodo\n---\ny\n",
             M,
@@ -891,21 +752,41 @@ mod tests {
         check("Todo\n===\n\n#\n", M, Some("Todo"), Empty);
         check("Todo\n---\n##\n", M, Some("Todo"), Empty);
         check("\n===\nTodo\n---\nx\n", M, Some("Todo"), Content);
-        check("Todo\r\n===\r\nx\r\n", M, Some("Todo"), Content);
-        check("Todo\r\n---\r\n", M, Some("Todo"), Empty);
-        check("## Todo\r\nLater\r\n---\r\nx\r\n", M, Some("Todo"), Empty);
-        check("Todo\r===\rx\r", M, Some("Todo"), Content);
-        check("Todo\r---\r", M, Some("Todo"), Empty);
-        check("## Todo\rLater\r---\rx\r", M, Some("Todo"), Empty);
-        check("Todo\r===\rLater\r---\rx\r", M, Some("Todo"), Content);
-        check("Todo\r---\r\rx\r", M, Some("Todo"), Content);
-        check("\r\rx\r", P, None, Content);
-        check("## Todo\rx", M, Some("Todo"), Content);
+        // Section emptiness, nesting, and missing headings.
+        check("## Todo\n\n## Later\nx\n", M, Some("Todo"), Empty);
+        check("## Todo\n### Nested\n", M, Some("Todo"), Empty);
+        check("# Title\n", P, Some("Title"), missing);
+        check(
+            "## Todo\n\ntext\n\n### Nested\n\nmore\n\n## Later\nx\n",
+            M,
+            Some("Nested"),
+            Content,
+        );
+        check("## Other\nx\n", M, Some("Todo"), missing);
+        // An empty heading still ends the section above it.
+        check("## Todo\n#\n", M, Some("Todo"), Empty);
+        check("## Todo\n# ##\nx\n", M, Some("Todo"), Empty);
+        // Fences close only on the same marker, at least as long as the opener.
+        check("````\n```\n## Todo\n````\nx\n", M, Some("Todo"), missing);
+        check("```\n~~~\n## Todo\nx\n", M, Some("Todo"), missing);
+        check("```\n```rust\n## Todo\nx\n", M, Some("Todo"), missing);
+        check("```x```\n## Todo\nx\n", M, Some("Todo"), Content);
+        // Matching folds case and repeated whitespace.
+        check("## Todo  List\nx\n", M, Some("Todo List"), Content);
+        check("## Straße\nx\n", M, Some("STRASSE"), Content);
+        // A BOM does not hide the first heading.
+        check("\u{feff}## Todo\nx\n", M, Some("Todo"), Content);
+        check("\u{feff}\n", P, None, Empty);
     }
 
     #[test]
-    fn crlf_and_cr_files_read_the_same_at_any_chunk_size() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table row per disk edge case"
+    )]
+    fn disk_reads_match_at_any_chunk_size() {
         let directory = test_context::temp_dir();
+        let missing = State::Problem(Problem::MissingHeading);
         let cases = [
             ("setext.md", "Todo\n===\nx\n", Some("Todo"), State::Content),
             (
@@ -915,6 +796,18 @@ mod tests {
                 State::Content,
             ),
             ("cr-only.md", "Todo\r---\rx\r", Some("Todo"), State::Content),
+            (
+                "cr-setext-empty.md",
+                "Todo\r---\r",
+                Some("Todo"),
+                State::Empty,
+            ),
+            (
+                "cr-blank-setext.md",
+                "Todo\r---\r\rx\r",
+                Some("Todo"),
+                State::Content,
+            ),
             (
                 "cr-empty.md",
                 "## Todo\rLater\r---\rx\r",
@@ -931,8 +824,9 @@ mod tests {
                 "fenced-setext.md",
                 "```\nTodo\n===\nx\n```\n",
                 Some("Todo"),
-                State::Problem(Problem::MissingHeading),
+                missing,
             ),
+            ("fenced.md", "```\n## Todo\nx\n", Some("Todo"), missing),
             ("setext-eof.md", "Todo\n===", Some("Todo"), State::Empty),
             ("plain-cr.txt", "\r\rx\r", None, State::Content),
             (
@@ -940,6 +834,38 @@ mod tests {
                 "## Todo\r \r  ## Later\n",
                 Some("Todo"),
                 State::Empty,
+            ),
+            ("closed.md", "## Todo ##\nx\n", Some("Todo"), State::Content),
+            (
+                "empty-heading.md",
+                "## Todo\n#\n",
+                Some("Todo"),
+                State::Empty,
+            ),
+            (
+                "nested.md",
+                "## Todo\n### Nested\nx\n",
+                Some("Nested"),
+                State::Content,
+            ),
+            (
+                "indented-heading.typ",
+                "ab\n\n  = Todo\nx\n",
+                Some("Todo"),
+                missing,
+            ),
+            (
+                "deep.typ",
+                "======= Todo\nx\n",
+                Some("Todo"),
+                State::Content,
+            ),
+            ("typst-cr.typ", "= Todo\rx\r", Some("Todo"), State::Content),
+            (
+                "bom.md",
+                "\u{feff}## Todo\nx\n",
+                Some("Todo"),
+                State::Content,
             ),
         ];
         for (name, text, section, expected) in cases {

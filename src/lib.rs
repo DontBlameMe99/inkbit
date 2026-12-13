@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prune_bridge_drops_retired_color_roles() {
+    fn prune_bridge_drops_retired_roles_but_rejects_shared_lines() {
         let source = "local COLOR_ROLES = {\n  \"surface_variant\",\n  \"outline\",\n  \"primary\",\n}\n";
         assert_eq!(
             prune_bridge(source).expect("pruned"),
@@ -111,10 +111,6 @@ mod tests {
             prune_bridge(source).expect("pruned"),
             "roles = {\n  \"primary\",\n}\n"
         );
-    }
-
-    #[test]
-    fn prune_bridge_rejects_a_retired_role_sharing_a_line() {
         let source = "roles = { \"outline\", \"primary\" }\n";
         assert!(prune_bridge(source).is_err());
     }

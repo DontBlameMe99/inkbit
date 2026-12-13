@@ -160,6 +160,16 @@ fn note(root: &Path, text: &str) -> PathBuf {
     path
 }
 
+fn wait_for_marker(marker: &Path, want: &str) -> bool {
+    (0..500).any(|_| {
+        if fs::read_to_string(marker).is_ok_and(|text| text == want) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+        false
+    })
+}
+
 #[test]
 fn widget_opens_the_note_with_xdg_open() {
     let root = scratch("open");
@@ -182,19 +192,26 @@ fn widget_opens_the_note_with_xdg_open() {
     let ops = helper.call("click", json!({}));
 
     assert_eq!(ops, Vec::<Value>::new());
-    let mut opened = false;
-    for _ in 0..100 {
-        if marker.exists() {
-            opened = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(opened);
-    assert_eq!(
-        fs::read_to_string(&marker).expect("marker"),
-        path.to_str().expect("utf8")
-    );
+    assert!(wait_for_marker(&marker, path.to_str().expect("utf8")));
+
+    // A custom open command gets its words first and the path last.
+    let kitty_marker = root.join("opened-by-kitty");
+    let kitty = bin.join("kitty");
+    fs::write(
+        &kitty,
+        format!(
+            "#!/bin/sh\nprintf '%s\n' \"$@\" > '{}'\n",
+            kitty_marker.display()
+        ),
+    )
+    .expect("kitty script");
+    fs::set_permissions(&kitty, fs::Permissions::from_mode(0o755))
+        .expect("chmod kitty");
+    helper.config["open_command"] = json!("kitty -e nvim");
+    let ops = helper.call("click", json!({}));
+    assert_eq!(ops, Vec::<Value>::new());
+    let want = format!("-e\nnvim\n{}\n", path.display());
+    assert!(wait_for_marker(&kitty_marker, &want));
 }
 
 #[test]
