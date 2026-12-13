@@ -406,8 +406,9 @@ mod tests {
 
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
+        let last = seen();
         stop();
-        assert!(reached, "recreated target, seen {:?}", seen());
+        assert!(reached, "recreated target, seen {last:?}");
 
         // A repoint to a missing target in another directory.
         let first = first_dir.join("real.md");
@@ -430,20 +431,27 @@ mod tests {
 
         fs::write(&second, "").expect("create second target");
         let reached = wait_for(State::Empty);
+        let last = seen();
         stop();
-        assert!(reached, "repointed target, seen {:?}", seen());
+        assert!(reached, "repointed target, seen {last:?}");
 
         // A replaced target parent, recreated before the next configure.
+        // The old parent is renamed aside instead of deleted so its inode
+        // stays alive and the new parent cannot reuse its identity.
         let parent_dir = directory.join("parent");
+        let moved_dir = directory.join("parent-old");
         fs::create_dir(&parent_dir).expect("parent dir");
         let target = parent_dir.join("note.md");
         fs::write(&target, "text").expect("target");
         assert!(configure(&target, None));
         let _ = remember(State::Content);
 
-        fs::remove_file(&target).expect("delete target");
-        fs::remove_dir(&parent_dir).expect("remove parent");
+        fs::rename(&parent_dir, &moved_dir).expect("move parent");
         fs::create_dir(&parent_dir).expect("recreate parent");
+        // Deleting inside the moved directory settles the old watcher
+        // against the now-missing target path.
+        fs::remove_file(moved_dir.join("note.md"))
+            .expect("delete moved target");
         let gone = wait_for(State::Problem(Problem::MissingFile));
         assert!(gone, "settle should notice the deletion");
         assert!(configure(&target, None));
@@ -451,8 +459,9 @@ mod tests {
 
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
+        let last = seen();
         stop();
-        assert!(reached, "replaced parent, seen {:?}", seen());
+        assert!(reached, "replaced parent, seen {last:?}");
     }
 
     #[test]
