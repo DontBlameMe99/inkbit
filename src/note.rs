@@ -1,7 +1,8 @@
 //! The watched note: which headings it has, and whether it holds content.
 //!
-//! Two dialects have pickable headings: Markdown (`#`, `##`) and Typst (`=`,
-//! `==`). Everything else is watched as a whole file, with no heading mode.
+//! Two dialects have pickable headings: Markdown (`#`, `##`, and setext
+//! `===` and `---` underlines) and Typst (`=`, `==`). Everything else is
+//! watched as a whole file, with no heading mode.
 //! A heading ends the section it belongs to when one of the same or a higher
 //! level follows, so nested subheadings stay part of their parent.
 
@@ -10,12 +11,13 @@ use std::env::var_os;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::mem::take;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
 use std::sync::{Mutex, PoisonError};
 
-use memchr::memchr;
+use memchr::memchr2;
 
 /// The dialect for `path`. Only `.md`, `.markdown`, and `.typ` are markup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -321,12 +323,19 @@ fn handle_chunk(
     ascii_mode: &mut bool,
     chunk: &[u8],
 ) -> Result<Option<State>, ()> {
-    if chunk.iter().all(|byte| is_ascii_ws(*byte))
+    if scan.pending.is_empty()
+        && partial.last() != Some(&b'\r')
+        && chunk.iter().all(|byte| is_ascii_ws(*byte))
         && partial.iter().all(|byte| is_ascii_ws(*byte))
     {
         // Keep the trailing whitespace as the next line's start, so a
         // whitespace run crossing the chunk boundary keeps its indent.
-        match chunk.iter().rposition(|byte| *byte == b'\n') {
+        // Blank lines are skipped here, so this path is off while a setext
+        // candidate is pending: a blank line would discard it.
+        match chunk
+            .iter()
+            .rposition(|byte| *byte == b'\n' || *byte == b'\r')
+        {
             Some(index) => {
                 partial.clear();
                 let rest = chunk.get(index.saturating_add(1)..).unwrap_or(&[]);
@@ -351,12 +360,33 @@ fn process_chunk(
     chunk_ascii: bool,
 ) -> Result<Option<State>, ()> {
     let mut pos = 0_usize;
+    // A CR at the end of the last chunk stays in `partial` until this chunk
+    // shows whether an LF follows it. Feed that line first.
+    if partial.last() == Some(&b'\r') {
+        let result = scan.line_bytes(partial, *partial_ascii);
+        partial.clear();
+        *partial_ascii = true;
+        match result {
+            Ok(Some(state)) => return Ok(Some(state)),
+            Ok(None) => {}
+            Err(()) => return Err(()),
+        }
+        if chunk.first() == Some(&b'\n') {
+            pos = 1;
+        }
+    }
     while pos < chunk.len() {
         let rest = chunk.get(pos..).unwrap_or(&[]);
-        let Some(found) = memchr(b'\n', rest) else {
+        let Some(found) = memchr2(b'\r', b'\n', rest) else {
             break;
         };
         let end = pos.saturating_add(found);
+        // Keep a trailing CR in `partial` for the next chunk.
+        if chunk.get(end) == Some(&b'\r')
+            && end == chunk.len().saturating_sub(1)
+        {
+            break;
+        }
         let Some(line) = chunk.get(pos..end) else {
             return Err(());
         };
@@ -366,6 +396,9 @@ fn process_chunk(
             Err(()) => return Err(()),
         }
         pos = end.saturating_add(1);
+        if chunk.get(end) == Some(&b'\r') && chunk.get(pos) == Some(&b'\n') {
+            pos = pos.saturating_add(1);
+        }
     }
     let rest = chunk.get(pos..).unwrap_or(&[]);
     partial.extend_from_slice(rest);
@@ -396,10 +429,13 @@ fn feed_line(
 /// Reports whether `text` holds content, optionally only under `section`.
 #[cfg(test)]
 pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut scan = Scan::new(kind, section);
-    for line in text.lines() {
-        if let Some(state) = scan.line(line) {
-            return state;
+    for line in normalized.lines() {
+        match scan.line_bytes(line.as_bytes(), false) {
+            Ok(Some(state)) => return state,
+            Ok(None) => {}
+            Err(()) => return State::Problem(Problem::Unreadable),
         }
     }
     scan.finish()
@@ -421,6 +457,9 @@ struct Scan<'a> {
     level: Option<usize>,
     fence: Option<Fence>,
     first: bool,
+    // Trimmed previous line that a setext underline would make a heading.
+    // Empty when there is no candidate. Reused across lines.
+    pending: String,
 }
 
 /// What the first byte of a line decides, if anything.
@@ -437,6 +476,7 @@ impl<'a> Scan<'a> {
             level: None,
             fence: None,
             first: true,
+            pending: String::new(),
         }
     }
 
@@ -460,6 +500,13 @@ impl<'a> Scan<'a> {
         {
             return self.heading(depth, title);
         }
+        if self.kind == Kind::Markdown
+            && self.fence.is_none()
+            && is_setext_candidate(line)
+        {
+            self.pending.push_str(line.trim());
+            return None;
+        }
         if self.level.is_some() && !line.trim().is_empty() {
             return Some(State::Content);
         }
@@ -479,6 +526,19 @@ impl<'a> Scan<'a> {
             }
             _ => raw,
         };
+        if !self.pending.is_empty() {
+            if self.kind == Kind::Markdown
+                && self.fence.is_none()
+                && let Some(depth) = setext_depth_ascii(line)
+            {
+                let title = take(&mut self.pending);
+                return Ok(self.heading(depth, &title));
+            }
+            self.pending.clear();
+            if self.level.is_some() {
+                return Ok(Some(State::Content));
+            }
+        }
         if ascii || line.is_ascii() {
             Ok(self.line_ascii(line))
         } else {
@@ -520,6 +580,14 @@ impl<'a> Scan<'a> {
         {
             let text = from_utf8(title).ok()?;
             return self.heading(depth, text);
+        }
+        if self.kind == Kind::Markdown
+            && self.fence.is_none()
+            && is_setext_candidate_ascii(line)
+        {
+            let text = from_utf8(trim_ascii(line)).ok()?;
+            self.pending.push_str(text);
+            return None;
         }
         if self.level.is_some() && !is_blank_ascii(line) {
             return Some(State::Content);
@@ -594,6 +662,11 @@ impl<'a> Scan<'a> {
         let Some(first) = line.first().copied() else {
             return FirstByte::Fallthrough;
         };
+        if self.kind == Kind::Markdown {
+            // Any Markdown line could be a setext title, and the line after
+            // it decides whether it was content or a heading.
+            return FirstByte::Fallthrough;
+        }
         if self.level.is_some()
             && !is_ascii_ws(first)
             && !matches!(first, b'#' | b'=' | b'`' | b'~')
@@ -625,6 +698,8 @@ impl<'a> Scan<'a> {
     const fn finish(&self) -> State {
         if self.level.is_none() && self.name.is_some() {
             State::Problem(Problem::MissingHeading)
+        } else if self.level.is_some() && !self.pending.is_empty() {
+            State::Content
         } else {
             State::Empty
         }
@@ -731,6 +806,69 @@ fn fence_run_ascii(line: &[u8]) -> Option<FenceRunAscii<'_>> {
         return None;
     }
     Some((marker, len, trimmed.get(len..)?))
+}
+
+fn setext_depth_ascii(line: &[u8]) -> Option<usize> {
+    let indent = line.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = line.get(indent..)?;
+    let marker = *rest.first()?;
+    if marker != b'=' && marker != b'-' {
+        return None;
+    }
+    let run = rest.iter().take_while(|byte| **byte == marker).count();
+    let after = rest.get(run..)?;
+    if !after.iter().all(|byte| is_ascii_ws(*byte)) {
+        return None;
+    }
+    Some(if marker == b'=' { 1 } else { 2 })
+}
+
+/// Whether `line` could be the title line of a setext heading. Blank lines,
+/// indented code, and underline lines on their own are not titles.
+fn is_setext_candidate(line: &str) -> bool {
+    !line.trim().is_empty() && is_setext_candidate_ascii(line.as_bytes())
+}
+
+fn is_setext_candidate_ascii(line: &[u8]) -> bool {
+    if line.first().is_none_or(|byte| is_ascii_ws(*byte))
+        && is_blank_ascii(line)
+    {
+        return false;
+    }
+    let indent = line.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    if matches!(line.get(indent), Some(b'\t')) {
+        return false;
+    }
+    if is_block_start(line.get(indent..).unwrap_or(&[])) {
+        return false;
+    }
+    setext_depth_ascii(line).is_none()
+}
+
+/// Whether `rest` starts a list item or a blockquote. Such a line is a
+/// block of its own, so a following underline cannot make it a heading.
+fn is_block_start(rest: &[u8]) -> bool {
+    match rest.first() {
+        Some(b'>') => true,
+        Some(b'-' | b'*' | b'+') => {
+            matches!(rest.get(1), None | Some(b' ' | b'\t'))
+        }
+        Some(byte) if byte.is_ascii_digit() => {
+            let digits =
+                rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let after = rest.get(digits..).unwrap_or(&[]);
+            digits <= 9
+                && matches!(after.first(), Some(b'.' | b')'))
+                && matches!(after.get(1), None | Some(b' ' | b'\t'))
+        }
+        _ => false,
+    }
 }
 
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
@@ -1017,6 +1155,150 @@ mod tests {
             let path = directory.join(name);
             fs::write(&path, text).expect("note");
             assert_eq!(read(&path, section), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn setext_and_line_endings_corpus() {
+        use Kind::{Markdown as M, Plain as P, Typst as T};
+        use State::{Content, Empty};
+        let missing = State::Problem(Problem::MissingHeading);
+        let check =
+            |text: &str, kind: Kind, section: Option<&str>, expected: State| {
+                assert_eq!(presence(text, kind, section), expected, "{text:?}");
+            };
+        check("Todo\n===\nx\n", M, Some("Todo"), Content);
+        check("Todo\n---\nx\n", M, Some("Todo"), Content);
+        check("Todo\n=\nx\n", M, Some("Todo"), Content);
+        check("Todo\n-\nx\n", M, Some("Todo"), Content);
+        check("Todo\n===\n", M, Some("Todo"), Empty);
+        check("  Todo\n  ===   \nx\n", M, Some("Todo"), Content);
+        check("Text before\n\nTodo\n---\nx\n", M, Some("Todo"), Content);
+        check("## Todo\nLater\n---\nx\n", M, Some("Todo"), Empty);
+        check("## Todo\nLater\n---\nx\n", M, Some("Later"), Content);
+        check("Todo\n===\nLater\n---\nx\n", M, Some("Todo"), Content);
+        check("Todo\n===\nLater\n===\nx\n", M, Some("Todo"), Empty);
+        check("Todo\n---\n### Nested\nx\n", M, Some("Todo"), Content);
+        check("## Todo\n- item\n---\n", M, Some("Todo"), Content);
+        check("## Todo\n1. item\n---\n", M, Some("Todo"), Content);
+        check("## Todo\n> quoted\n---\n", M, Some("Todo"), Content);
+        check("Todo\n\n===\nx\n", M, Some("Todo"), missing);
+        check("    Todo\n===\nx\n", M, Some("Todo"), missing);
+        check("Todo\n    ===\nx\n", M, Some("Todo"), missing);
+        check("===\nx\n", M, Some("Todo"), missing);
+        check("\n---\nx\n", M, Some("Todo"), missing);
+        check("Todo\n===\nx\n", T, Some("Todo"), missing);
+        check("Todo\n===\nx\n", P, Some("Todo"), missing);
+        check("== Todo\n= Later\nx\n", T, Some("Todo"), Empty);
+        check("= Todo\rx\r", T, Some("Todo"), Content);
+        check(
+            "```\nTodo\n===\nx\n```\nTodo\n---\ny\n",
+            M,
+            Some("Todo"),
+            Content,
+        );
+        check("```\nTodo\n===\nx\n", M, Some("Todo"), missing);
+        check("~~~\nTodo\n---\nx\n~~~\n", M, Some("Todo"), missing);
+        check("Todo\n```\n===\n```\n===\n", M, Some("Todo"), missing);
+        check(
+            "Todo\n===\n```\nLater\n---\n```\n",
+            M,
+            Some("Todo"),
+            Content,
+        );
+        check("## Todo\n```\ncode\n```\n", M, Some("Todo"), Content);
+        check("Todo\n---\nTodo\n---\nx\n", M, Some("Todo"), Empty);
+        check("Todo\n===\n\nTodo\n===\nx\n", M, Some("Todo"), Empty);
+        check("## Todo\n\n## Todo\nx\n", M, Some("Todo"), Empty);
+        check("Todo\n---\n## Other\nx\n", M, Some("Todo"), Empty);
+        check("Todo\n===\n\n#\n", M, Some("Todo"), Empty);
+        check("Todo\n---\n##\n", M, Some("Todo"), Empty);
+        check("\n===\nTodo\n---\nx\n", M, Some("Todo"), Content);
+        check("Todo\r\n===\r\nx\r\n", M, Some("Todo"), Content);
+        check("Todo\r\n---\r\n", M, Some("Todo"), Empty);
+        check("## Todo\r\nLater\r\n---\r\nx\r\n", M, Some("Todo"), Empty);
+        check("Todo\r===\rx\r", M, Some("Todo"), Content);
+        check("Todo\r---\r", M, Some("Todo"), Empty);
+        check("## Todo\rLater\r---\rx\r", M, Some("Todo"), Empty);
+        check("Todo\r===\rLater\r---\rx\r", M, Some("Todo"), Content);
+        check("Todo\r---\r\rx\r", M, Some("Todo"), Content);
+        check("\r\rx\r", P, None, Content);
+        check("## Todo\rx", M, Some("Todo"), Content);
+    }
+
+    #[test]
+    fn crlf_and_cr_files_read_the_same_at_any_chunk_size() {
+        let directory = test_context::temp_dir();
+        let cases = [
+            ("setext.md", "Todo\n===\nx\n", Some("Todo"), State::Content),
+            (
+                "setext-crlf.md",
+                "Todo\r\n---\r\nx\r\n",
+                Some("Todo"),
+                State::Content,
+            ),
+            ("cr-only.md", "Todo\r---\rx\r", Some("Todo"), State::Content),
+            (
+                "cr-empty.md",
+                "## Todo\rLater\r---\rx\r",
+                Some("Todo"),
+                State::Empty,
+            ),
+            (
+                "setext-crlf-empty.md",
+                "## Todo\r\nLater\r\n---\r\nx\r\n",
+                Some("Todo"),
+                State::Empty,
+            ),
+            (
+                "fenced-setext.md",
+                "```\nTodo\n===\nx\n```\n",
+                Some("Todo"),
+                State::Problem(Problem::MissingHeading),
+            ),
+            ("setext-eof.md", "Todo\n===", Some("Todo"), State::Empty),
+            ("plain-cr.txt", "\r\rx\r", None, State::Content),
+            (
+                "cr-blank-lines.md",
+                "## Todo\r \r  ## Later\n",
+                Some("Todo"),
+                State::Empty,
+            ),
+        ];
+        for (name, text, section, expected) in cases {
+            let path = directory.join(name);
+            fs::write(&path, text).expect("note");
+            assert_eq!(read(&path, section), expected, "{name}");
+            for size in 1..=8_usize {
+                let mut buffer = vec![0_u8; size];
+                assert_eq!(
+                    scan_with_buffer(
+                        &path,
+                        section,
+                        Kind::of(&path),
+                        &mut buffer
+                    ),
+                    expected,
+                    "{name} buffer {size}"
+                );
+            }
+        }
+        // Pending content settles before invalid bytes on the next line.
+        let path = directory.join("pending-before-invalid.md");
+        fs::write(&path, b"## Todo\nLater\n\xff\n").expect("note");
+        assert_eq!(read(&path, Some("Todo")), State::Content);
+        for size in 1..=8_usize {
+            let mut buffer = vec![0_u8; size];
+            assert_eq!(
+                scan_with_buffer(
+                    &path,
+                    Some("Todo"),
+                    Kind::Markdown,
+                    &mut buffer
+                ),
+                State::Content,
+                "buffer {size}"
+            );
         }
     }
 }
