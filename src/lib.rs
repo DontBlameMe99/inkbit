@@ -6,6 +6,7 @@ mod watch;
 pub mod widget;
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -37,17 +38,34 @@ pub(crate) fn build_plugin() -> Plugin {
             include_bytes!("../assets/inkbit-thumbnail.webp"),
         )
 }
+
+fn utf8_args(args: impl IntoIterator<Item = OsString>) -> Option<Vec<String>> {
+    args.into_iter().map(|arg| arg.into_string().ok()).collect()
+}
+
+fn bad_emit_args(args: &[String]) -> bool {
+    if args.get(1).map(String::as_str) != Some("emit") {
+        return false;
+    }
+    let dir_ok = args.get(2).is_some_and(|dir| !dir.is_empty());
+    let helper_ok = args.get(3).is_some_and(|helper| {
+        !helper.is_empty() && !helper.contains(['"', '\n', '\r', '\\'])
+    });
+    args.len() > 4 || !(dir_ok && helper_ok)
+}
 #[must_use = "the exit code must be returned to the caller"]
 pub fn run() -> ExitCode {
-    let args: Vec<String> = env::args().take(5).collect();
-    let emit = args.get(1).map(String::as_str) == Some("emit");
-    if emit && args.get(4).is_some() {
+    let Some(args) = utf8_args(env::args_os()) else {
+        eprintln!("noctalia: arguments must be valid UTF-8");
+        return ExitCode::FAILURE;
+    };
+    if bad_emit_args(&args) {
         eprintln!("noctalia: emit takes a target directory and a helper name");
         return ExitCode::FAILURE;
     }
     let code = noctalia_rs::run(&build_plugin());
     if code == ExitCode::SUCCESS
-        && emit
+        && args.get(1).map(String::as_str) == Some("emit")
         && let Some(dir) = args.get(2)
         && let Err(error) =
             prune_bridge_file(&Path::new(dir).join("lib/bridge.luau"))
@@ -86,7 +104,9 @@ fn prune_bridge(source: &str) -> io::Result<String> {
         fixed.push('\n');
     }
     for role in RETIRED {
-        if fixed.contains(&format!("\"{role}\"")) {
+        if fixed.contains(&format!("\"{role}\""))
+            || fixed.contains(&format!("'{role}'"))
+        {
             return Err(io::Error::other(format!(
                 "the bridge still lists {role}"
             )));
@@ -113,5 +133,78 @@ mod tests {
         );
         let source = "roles = { \"outline\", \"primary\" }\n";
         assert!(prune_bridge(source).is_err());
+    }
+
+    #[test]
+    fn prune_bridge_rejects_a_single_quoted_retired_role() {
+        let source = "roles = {\n  'outline',\n}\n";
+        assert!(prune_bridge(source).is_err());
+    }
+
+    #[test]
+    fn non_utf8_arguments_are_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = [OsString::from("inkbit"), OsString::from_vec(vec![0xff])];
+        assert!(utf8_args(args).is_none());
+        let args = [OsString::from("inkbit"), OsString::from("serve")];
+        assert_eq!(
+            utf8_args(args),
+            Some(vec!["inkbit".to_owned(), "serve".to_owned()])
+        );
+    }
+
+    #[test]
+    fn emit_arguments_are_checked() {
+        let words = |list: &[&str]| {
+            list.iter()
+                .copied()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert!(!bad_emit_args(&words(&[
+            "inkbit",
+            "emit",
+            "out",
+            "inkbit-helper"
+        ])));
+        assert!(!bad_emit_args(&words(&[
+            "inkbit", "serve", "data", "spool"
+        ])));
+        assert!(bad_emit_args(&words(&["inkbit", "emit", "out"])));
+        assert!(bad_emit_args(&words(&[
+            "inkbit",
+            "emit",
+            "out",
+            "inkbit-helper",
+            "extra"
+        ])));
+        assert!(bad_emit_args(&words(&[
+            "inkbit",
+            "emit",
+            "",
+            "inkbit-helper"
+        ])));
+        assert!(bad_emit_args(&words(&["inkbit", "emit", "out", ""])));
+        assert!(bad_emit_args(&words(&["inkbit", "emit", "out", "a\"b"])));
+        assert!(bad_emit_args(&words(&["inkbit", "emit", "out", "a\\b"])));
+        assert!(bad_emit_args(&words(&["inkbit", "emit", "out", "a\nb"])));
+    }
+
+    #[test]
+    fn translation_keys_cover_the_manifest_without_duplicates() {
+        use std::collections::HashSet;
+        let mut keys = HashSet::new();
+        for (key, _) in TRANSLATIONS {
+            assert!(keys.insert(*key), "duplicate translation key {key}");
+        }
+        for line in include_str!("../noctalia.toml").lines() {
+            if line.contains("label_key") || line.contains("description_key") {
+                let key = line.split('"').nth(1).expect("manifest key");
+                assert!(
+                    keys.contains(key),
+                    "manifest key {key} has no translation"
+                );
+            }
+        }
     }
 }

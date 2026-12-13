@@ -53,10 +53,9 @@ pub fn update(ctx: &Context) -> Result<Vec<Op>> {
         "render" => Ok(render(ctx, false)),
         // Lifecycle events can drop the bar node host-side, so redraw in full
         // even when the cached draw still matches.
-        "enable" | "outputs_changed" | "refresh" | "config_changed" => {
-            Ok(render(ctx, true))
-        }
-        "exit" => {
+        "enable" | "open" | "outputs_changed" | "refresh"
+        | "config_changed" => Ok(render(ctx, true)),
+        "close" | "exit" => {
             reset();
             Ok(Vec::new())
         }
@@ -193,11 +192,18 @@ fn observe(
         return (state, false, watch::generation());
     };
     let resolved = watch::configure(path, heading);
-    let generation = watch::generation();
+    let mut generation = watch::generation();
+    watch::forget();
     // Read the resolved path so this read shares the fingerprint cache
     // entry the watcher settle read used.
     let read_path = resolved.as_deref().unwrap_or(path);
-    let state = note::read_with_kind(read_path, Kind::of(path), heading);
+    let mut state = note::read_with_kind(read_path, Kind::of(path), heading);
+    let mut attempts = 0_usize;
+    while watch::generation() != generation && attempts < 3 {
+        attempts = attempts.saturating_add(1);
+        generation = watch::generation();
+        state = note::read_with_kind(read_path, Kind::of(path), heading);
+    }
     let _ = watch::remember(state);
     (state, resolved.is_none(), generation)
 }
@@ -345,6 +351,7 @@ mod tests {
 
     use super::*;
     use crate::test_context;
+    use crate::translations::TRANSLATIONS;
 
     fn fresh() -> (MutexGuard<'static, ()>, PathBuf) {
         let guard = test_context::lock();
@@ -480,6 +487,63 @@ mod tests {
         let forced = test_context::context("config_changed", config);
         let forced_ops = update(&forced).expect("render");
         assert!(glyph(&forced_ops).is_some());
+    }
+
+    #[test]
+    fn every_status_key_has_a_translation() {
+        let states = [
+            State::Unset,
+            State::Empty,
+            State::Content,
+            State::Problem(Problem::MissingFile),
+            State::Problem(Problem::MissingHeading),
+            State::Problem(Problem::NotAbsolute),
+            State::Problem(Problem::Unreadable),
+        ];
+        for state in states {
+            let key = status_key(state);
+            assert!(
+                TRANSLATIONS.iter().any(|(known, _)| *known == key),
+                "{key}"
+            );
+        }
+        for key in ["tooltip.heading", "tooltip.click", "tooltip.open"] {
+            assert!(
+                TRANSLATIONS.iter().any(|(known, _)| *known == key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_forgets_the_draw_and_open_redraws() {
+        let _guard = test_context::lock();
+        reset();
+        let directory = test_context::temp_dir();
+        let path = note(&directory, "note.md", "hello\n");
+        let config = json!({
+            "path": path.to_str().expect("utf8"),
+            "glyph": "note",
+            "hide_when_empty": false,
+            "heading": "",
+        });
+        let ctx = test_context::context("render", config.clone());
+        assert!(glyph(&update(&ctx).expect("render")).is_some());
+        let closed = test_context::context("close", config.clone());
+        let _ = update(&closed).expect("close");
+        assert!(
+            glyph(&update(&ctx).expect("render")).is_some(),
+            "the render after close redraws in full"
+        );
+        assert!(
+            glyph(&update(&ctx).expect("render")).is_none(),
+            "an unchanged render stays quiet"
+        );
+        let opened = test_context::context("open", config);
+        assert!(
+            glyph(&update(&opened).expect("open")).is_some(),
+            "open redraws in full"
+        );
     }
 
     #[test]

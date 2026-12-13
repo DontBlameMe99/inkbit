@@ -186,6 +186,11 @@ pub fn remember(state: State) -> bool {
     true
 }
 
+/// Forgets the handled state, so the next settle read reports a change.
+pub fn forget() {
+    *lock(&SEEN) = None;
+}
+
 fn watch_parent(parent: &Path) -> notify::Result<RecommendedWatcher> {
     let (sender, receiver) = mpsc::channel();
     let config = Config::default().with_event_kinds(
@@ -243,11 +248,11 @@ fn about_the_note(incoming: &notify::Result<Event>) -> Option<bool> {
 fn settle(receiver: &Receiver<bool>) {
     while let Ok(first) = receiver.recv() {
         let rescan = debounce(receiver, first);
+        let sampled = generation();
         let watching = lock(&WATCHING).clone();
         let Some(target) = watching else {
             continue;
         };
-        let sampled = generation();
         let resolved = target
             .source
             .canonicalize()
@@ -263,6 +268,12 @@ fn settle(receiver: &Receiver<bool>) {
         // read may be stale, and the queued event settles it again.
         if generation() != sampled {
             continue;
+        }
+        if let Some(current) = &mut *lock(&WATCHING)
+            && current.source == target.source
+            && current.path == target.path
+        {
+            current.target_id = identity(&resolved);
         }
         let changed = remember(state);
         if changed || rescan || moved {
@@ -344,6 +355,49 @@ mod tests {
         symlink(&second, &link).expect("repoint");
 
         let reached = wait_for(State::Empty);
+        stop();
+        assert!(reached);
+    }
+
+    #[test]
+    fn writes_through_a_recreated_hardlink_alias_are_noticed() {
+        let _guard = test_context::lock();
+        let directory = test_context::temp_dir();
+        let path = directory.join("real.md");
+        fs::write(&path, "text").expect("note");
+        assert!(configure(&path, None).is_some());
+        let _ = remember(State::Content);
+
+        // Recreate the note under a new inode with the same state. The
+        // settle that follows must refresh the tracked inode identity.
+        let staged = directory.join("staged.md");
+        fs::write(&staged, "text").expect("staged note");
+        fs::remove_file(&path).expect("delete note");
+        fs::rename(&staged, &path).expect("recreate note");
+        let refreshed = (0..100).any(|_| {
+            let watching = lock(&WATCHING);
+            let fresh = watching
+                .as_ref()
+                .is_some_and(|current| current.target_id == identity(&path));
+            drop(watching);
+            if fresh {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
+        assert!(refreshed, "settle should refresh the target identity");
+
+        let alias = directory.join("alias.md");
+        fs::hard_link(&path, &alias).expect("hard link");
+        fs::write(&alias, "").expect("write through alias");
+        let reached = (0..100).any(|_| {
+            if seen() == Some(State::Empty) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        });
         stop();
         assert!(reached);
     }
@@ -464,6 +518,25 @@ mod tests {
         let last = seen();
         stop();
         assert!(reached, "replaced parent, seen {last:?}");
+    }
+
+    #[test]
+    fn the_state_key_matches_the_generated_bridge_key() {
+        assert_eq!(
+            format!("{}.state", crate::build_plugin().state_key()),
+            STATE_KEY
+        );
+    }
+
+    #[test]
+    fn forget_makes_the_next_remember_report_a_change() {
+        let _guard = test_context::lock();
+        stop();
+        assert!(remember(State::Content));
+        assert!(!remember(State::Content));
+        forget();
+        assert!(remember(State::Content));
+        stop();
     }
 
     #[test]
