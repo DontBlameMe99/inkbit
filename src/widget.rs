@@ -14,7 +14,7 @@ use noctalia_rs::{Context, Op, Result, ui};
 use serde_json::{Value, json};
 
 use crate::lock;
-use crate::note::{self, Problem, State, TargetRef};
+use crate::note::{self, Kind, Problem, State, TargetRef};
 use crate::watch;
 
 const DEFAULT_GLYPH: &str = "note";
@@ -127,28 +127,45 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
 
     let target = note::resolve_ref(raw);
     let (state, watch_failed, generation) = observe(&target, heading);
+    let source = raw.trim();
+    let mut cache = lock(&DRAWN);
+    // Compare borrowed values first, so a tick that changed nothing about
+    // the frame allocates no `Drawn` to throw away.
+    if !force
+        && cache.as_ref().is_some_and(|(cached, _)| {
+            cached.state == state
+                && cached.glyph == glyph
+                && cached.heading.as_deref() == heading
+                && cached.watch_failed == watch_failed
+                && cached.source == source
+                && cached.hide_empty == hide_empty
+                && color_matches(ctx, &cached.color, state)
+        })
+    {
+        if let Some((_, cached_generation)) = cache.as_mut() {
+            *cached_generation = generation;
+        }
+        let interval = if watch_failed {
+            RETRY_INTERVAL_MS
+        } else {
+            IDLE_INTERVAL_MS
+        };
+        return vec![Op::set_interval(interval)];
+    }
     let drawn = Drawn {
         state,
         glyph: glyph.to_owned(),
         heading: heading.map(str::to_owned),
         color: state_color(ctx, state),
         watch_failed,
-        source: raw.trim().to_owned(),
+        source: source.to_owned(),
         hide_empty,
     };
-
     let interval = if drawn.watch_failed {
         RETRY_INTERVAL_MS
     } else {
         IDLE_INTERVAL_MS
     };
-    let mut cache = lock(&DRAWN);
-    if !force && cache.as_ref().is_some_and(|(cached, _)| *cached == drawn) {
-        if let Some((_, cached_generation)) = cache.as_mut() {
-            *cached_generation = generation;
-        }
-        return vec![Op::set_interval(interval)];
-    }
     let mut ops = vec![Op::set_interval(interval)];
     ops.extend(bar_ops(ctx, &drawn));
     if drawn.watch_failed {
@@ -175,11 +192,14 @@ fn observe(
         };
         return (state, false, watch::generation());
     };
-    let watch_failed = !watch::configure(path, heading);
+    let resolved = watch::configure(path, heading);
     let generation = watch::generation();
-    let state = note::read(path, heading);
+    // Read the resolved path so this read shares the fingerprint cache
+    // entry the watcher settle read used.
+    let read_path = resolved.as_deref().unwrap_or(path);
+    let state = note::read_with_kind(read_path, Kind::of(path), heading);
     let _ = watch::remember(state);
-    (state, watch_failed, generation)
+    (state, resolved.is_none(), generation)
 }
 /// Whether the last drawn frame still matches this render, checked against
 /// borrowed config values so an unchanged render allocates nothing. The

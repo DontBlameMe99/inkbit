@@ -11,7 +11,6 @@ use std::env::var_os;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::mem::take;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
@@ -207,18 +206,12 @@ fn cache_store(
     });
 }
 
-/// Reads `path` and reports its state under `section`.
-///
-/// An unchanged file is answered from a fingerprint taken with `metadata`,
-/// without opening or scanning it. The scan itself reads large chunks and
-/// stops as soon as the answer cannot change any more.
-pub fn read(path: &Path, section: Option<&str>) -> State {
-    read_with_kind(path, Kind::of(path), section)
-}
-
 /// Reads `path`, treating it as `kind` instead of sniffing the extension.
 /// The watcher canonicalizes symlinks, so it passes the kind of the
-/// configured path to parse what the user picked.
+/// configured path to parse what the user picked. An unchanged file is
+/// answered from a fingerprint taken with `metadata`, without opening or
+/// scanning it. The scan itself reads large chunks and stops as soon as
+/// the answer cannot change any more.
 #[must_use]
 pub fn read_with_kind(path: &Path, kind: Kind, section: Option<&str>) -> State {
     match fs::metadata(path) {
@@ -349,26 +342,39 @@ struct Fence {
 
 type FenceRun<'a> = (u8, usize, &'a str);
 
+/// The previous line could be a setext title. Only whether it folds to the
+/// wanted heading is kept, and only while the section is not found yet. A
+/// setext heading at or above the found level ends the section whatever
+/// its title, so the text itself never needs to be stored.
+#[derive(Clone, Copy)]
+enum Pending {
+    None,
+    Candidate(bool),
+}
+
 struct Scan<'a> {
     kind: Kind,
     name: Option<&'a str>,
+    // `name` folded once, so matching a heading allocates nothing.
+    wanted_folded: Option<String>,
     level: Option<usize>,
     fence: Option<Fence>,
     first: bool,
-    // Trimmed previous line that a setext underline would make a heading.
-    // Empty when there is no candidate. Reused across lines.
-    pending: String,
+    pending: Pending,
 }
 
 impl<'a> Scan<'a> {
     fn new(kind: Kind, section: Option<&'a str>) -> Self {
+        let name = section.map(str::trim).filter(|value| !value.is_empty());
+        let wanted_folded = name.map(fold);
         Self {
             kind,
-            name: section.map(str::trim).filter(|value| !value.is_empty()),
+            name,
+            wanted_folded,
             level: None,
             fence: None,
             first: true,
-            pending: String::new(),
+            pending: Pending::None,
         }
     }
 
@@ -384,6 +390,18 @@ impl<'a> Scan<'a> {
         if !self.kind.markup() {
             return Some(State::Problem(Problem::MissingHeading));
         }
+        // A plain first character cannot open a fence, be a heading, or
+        // start a block, so the line can only be a setext candidate.
+        if self.kind == Kind::Markdown
+            && self.fence.is_none()
+            && let Some(ch) = line.chars().next()
+            && !ch.is_whitespace()
+            && !matches!(ch, '#' | '`' | '~' | '>' | '-' | '*' | '+' | '=')
+            && !ch.is_ascii_digit()
+        {
+            self.mark_pending(line);
+            return None;
+        }
         if self.fence_line(line) {
             return None;
         }
@@ -396,7 +414,7 @@ impl<'a> Scan<'a> {
             && self.fence.is_none()
             && is_setext_candidate(line)
         {
-            self.pending.push_str(line.trim());
+            self.mark_pending(line);
             return None;
         }
         if self.level.is_some() && !line.trim().is_empty() {
@@ -414,15 +432,14 @@ impl<'a> Scan<'a> {
             }
             _ => raw,
         };
-        if !self.pending.is_empty() {
+        if let Pending::Candidate(found) = self.pending {
+            self.pending = Pending::None;
             if self.kind == Kind::Markdown
                 && self.fence.is_none()
                 && let Some(depth) = setext_depth_ascii(line)
             {
-                let title = take(&mut self.pending);
-                return self.heading(depth, &title);
+                return self.heading_found(depth, found);
             }
-            self.pending.clear();
             if self.level.is_some() {
                 return Some(State::Content);
             }
@@ -463,21 +480,85 @@ impl<'a> Scan<'a> {
     }
 
     fn heading(&mut self, depth: usize, title: &str) -> Option<State> {
+        let found = self.matches_wanted(title);
+        self.heading_found(depth, found)
+    }
+
+    fn heading_found(&mut self, depth: usize, found: bool) -> Option<State> {
         if self.level.is_some_and(|level| depth <= level) {
             return Some(State::Empty);
         }
-        if self.level.is_none()
-            && self.name.is_some_and(|name| fold(title) == fold(name))
-        {
+        if self.level.is_none() && found {
             self.level = Some(depth);
         }
         None
     }
 
+    fn mark_pending(&mut self, title: &str) {
+        self.pending = Pending::Candidate(
+            self.level.is_none() && self.matches_wanted(title),
+        );
+    }
+
+    /// Whether `title` folds to the wanted heading. The folded wanted text
+    /// is precomputed, so this compares streams and stops at the first
+    /// differing character instead of allocating both folded strings.
+    fn matches_wanted(&self, title: &str) -> bool {
+        let Some(wanted) = self.wanted_folded.as_deref() else {
+            return false;
+        };
+        let mut want = wanted.chars();
+        let mut started = false;
+        let mut space_pending = false;
+        for ch in title.chars() {
+            if ch.is_whitespace() {
+                if started {
+                    space_pending = true;
+                }
+                continue;
+            }
+            if space_pending {
+                if want.next() != Some(' ') {
+                    return false;
+                }
+                space_pending = false;
+            }
+            let mut expansion = ['\0'; 4];
+            let mut count = 0_usize;
+            match ch {
+                'ß' | 'ẞ' => {
+                    expansion = ['s', 's', '\0', '\0'];
+                    count = 2;
+                }
+                'ς' => {
+                    expansion = ['σ', '\0', '\0', '\0'];
+                    count = 1;
+                }
+                _ => {
+                    for (slot, lowered) in
+                        expansion.iter_mut().zip(ch.to_lowercase())
+                    {
+                        *slot = lowered;
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
+            for folded in expansion.iter().take(count) {
+                if want.next() != Some(*folded) {
+                    return false;
+                }
+            }
+            started = true;
+        }
+        want.next().is_none()
+    }
+
     const fn finish(&self) -> State {
         if self.level.is_none() && self.name.is_some() {
             State::Problem(Problem::MissingHeading)
-        } else if self.level.is_some() && !self.pending.is_empty() {
+        } else if self.level.is_some()
+            && matches!(self.pending, Pending::Candidate(_))
+        {
             State::Content
         } else {
             State::Empty
@@ -680,20 +761,35 @@ mod tests {
     #[test]
     fn a_note_that_cannot_be_read_is_a_problem() {
         let directory = test_context::temp_dir();
-        assert_eq!(read(&directory, None), State::Problem(Problem::Unreadable));
+        assert_eq!(
+            read_with_kind(&directory, Kind::of(&directory), None),
+            State::Problem(Problem::Unreadable)
+        );
         let path = directory.join("note.txt");
         fs::write(&path, [0xff, 0xfe]).expect("note");
-        assert_eq!(read(&path, None), State::Problem(Problem::Unreadable));
+        assert_eq!(
+            read_with_kind(&path, Kind::of(&path), None),
+            State::Problem(Problem::Unreadable)
+        );
         // Content settled before invalid bytes stays content.
         let path = directory.join("settled.txt");
         fs::write(&path, b"x\n\xff\n").expect("note");
-        assert_eq!(read(&path, None), State::Content);
+        assert_eq!(
+            read_with_kind(&path, Kind::of(&path), None),
+            State::Content
+        );
         let path = directory.join("settled.md");
         fs::write(&path, b"## Todo\nx\n\xff").expect("note");
-        assert_eq!(read(&path, Some("Todo")), State::Content);
+        assert_eq!(
+            read_with_kind(&path, Kind::of(&path), Some("Todo")),
+            State::Content
+        );
         let path = directory.join("settled-empty.md");
         fs::write(&path, b"## Todo\n#\n\xff").expect("note");
-        assert_eq!(read(&path, Some("Todo")), State::Empty);
+        assert_eq!(
+            read_with_kind(&path, Kind::of(&path), Some("Todo")),
+            State::Empty
+        );
     }
 
     #[test]
@@ -871,7 +967,11 @@ mod tests {
         for (name, text, section, expected) in cases {
             let path = directory.join(name);
             fs::write(&path, text).expect("note");
-            assert_eq!(read(&path, section), expected, "{name}");
+            assert_eq!(
+                read_with_kind(&path, Kind::of(&path), section),
+                expected,
+                "{name}"
+            );
             for size in 1..=8_usize {
                 let mut buffer = vec![0_u8; size];
                 assert_eq!(
@@ -889,7 +989,10 @@ mod tests {
         // Pending content settles before invalid bytes on the next line.
         let path = directory.join("pending-before-invalid.md");
         fs::write(&path, b"## Todo\nLater\n\xff\n").expect("note");
-        assert_eq!(read(&path, Some("Todo")), State::Content);
+        assert_eq!(
+            read_with_kind(&path, Kind::of(&path), Some("Todo")),
+            State::Content
+        );
         for size in 1..=8_usize {
             let mut buffer = vec![0_u8; size];
             assert_eq!(
