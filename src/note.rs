@@ -845,7 +845,30 @@ fn is_setext_candidate_ascii(line: &[u8]) -> bool {
     if matches!(line.get(indent), Some(b'\t')) {
         return false;
     }
+    if is_block_start(line.get(indent..).unwrap_or(&[])) {
+        return false;
+    }
     setext_depth_ascii(line).is_none()
+}
+
+/// Whether `rest` starts a list item or a blockquote. Such a line is a
+/// block of its own, so a following underline cannot make it a heading.
+fn is_block_start(rest: &[u8]) -> bool {
+    match rest.first() {
+        Some(b'>') => true,
+        Some(b'-' | b'*' | b'+') => {
+            matches!(rest.get(1), None | Some(b' ' | b'\t'))
+        }
+        Some(byte) if byte.is_ascii_digit() => {
+            let digits =
+                rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let after = rest.get(digits..).unwrap_or(&[]);
+            digits <= 9
+                && matches!(after.first(), Some(b'.' | b')'))
+                && matches!(after.get(1), None | Some(b' ' | b'\t'))
+        }
+        _ => false,
+    }
 }
 
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
@@ -1156,6 +1179,9 @@ mod tests {
         check("Todo\n===\nLater\n---\nx\n", M, Some("Todo"), Content);
         check("Todo\n===\nLater\n===\nx\n", M, Some("Todo"), Empty);
         check("Todo\n---\n### Nested\nx\n", M, Some("Todo"), Content);
+        check("## Todo\n- item\n---\n", M, Some("Todo"), Content);
+        check("## Todo\n1. item\n---\n", M, Some("Todo"), Content);
+        check("## Todo\n> quoted\n---\n", M, Some("Todo"), Content);
         check("Todo\n\n===\nx\n", M, Some("Todo"), missing);
         check("    Todo\n===\nx\n", M, Some("Todo"), missing);
         check("Todo\n    ===\nx\n", M, Some("Todo"), missing);
