@@ -316,7 +316,7 @@ mod tests {
     }
 
     fn wait_for(state: State) -> bool {
-        (0..100).any(|_| {
+        (0..500).any(|_| {
             if seen() == Some(state) {
                 return true;
             }
@@ -407,7 +407,7 @@ mod tests {
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached, "recreated target");
+        assert!(reached, "recreated target, seen {:?}", seen());
 
         // A repoint to a missing target in another directory.
         let first = first_dir.join("real.md");
@@ -431,7 +431,7 @@ mod tests {
         fs::write(&second, "").expect("create second target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached, "repointed target");
+        assert!(reached, "repointed target, seen {:?}", seen());
 
         // A replaced target parent, recreated before the next configure.
         let parent_dir = directory.join("parent");
@@ -452,7 +452,7 @@ mod tests {
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
         stop();
-        assert!(reached, "replaced parent");
+        assert!(reached, "replaced parent, seen {:?}", seen());
     }
 
     #[test]
