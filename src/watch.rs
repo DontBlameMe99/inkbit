@@ -60,20 +60,22 @@ pub fn generation() -> u64 {
 fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
-
 fn update_section(current: &mut Watching, section: Option<&str>) {
     if current.section.as_deref() != section {
         current.section = section.map(str::to_owned);
         bump();
     }
 }
-/// Points the watcher at `path`. Returns false when watching failed and the
-/// widget will only refresh on its own events.
+/// Points the watcher at `path`. Returns the resolved path to read the note
+/// from, or `None` when watching failed and the widget will only refresh on
+/// its own events. Reading the resolved path makes the render read and the
+/// watcher settle read share one fingerprint cache entry, so a symlinked
+/// note is not scanned twice per save.
 ///
 /// Repointing a symlink that lives in another directory generates no event
 /// on the resolved parent watch, so it is picked up at the next render that
 /// reaches `configure`: a forced or generation-changed one.
-pub fn configure(path: &Path, section: Option<&str>) -> bool {
+pub fn configure(path: &Path, section: Option<&str>) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok();
     // With no canonical path the symlink target itself is the intended
     // path, so a later creation lands on a watched parent.
@@ -119,7 +121,7 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
             current.target_id =
                 if unchanged { identity(&resolved) } else { None };
         }
-        return true;
+        return Some(resolved);
     }
     *watching = None;
     drop(watching);
@@ -127,7 +129,7 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
     bump();
     let Ok(watcher) = watch_parent(&parent) else {
         *lock(&WATCHER) = None;
-        return false;
+        return None;
     };
     *lock(&WATCHER) = Some(watcher);
     *lock(&WATCHING) = Some(Watching {
@@ -137,7 +139,7 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
         parent_id,
         target_id: identity(&resolved),
     });
-    true
+    Some(resolved)
 }
 
 /// The path a symlink at `source` points at, resolved lexically against
@@ -335,7 +337,7 @@ mod tests {
         fs::write(&second, "").expect("second target");
         let link = directory.join("link.md");
         symlink(&first, &link).expect("symlink");
-        assert!(configure(&link, None));
+        assert!(configure(&link, None).is_some());
         let _ = remember(State::Content);
 
         fs::remove_file(&link).expect("unlink");
@@ -355,7 +357,7 @@ mod tests {
         let directory = test_context::temp_dir();
         let path = directory.join("note.md");
         fs::write(&path, "").expect("empty note");
-        assert!(configure(&path, None));
+        assert!(configure(&path, None).is_some());
         let _ = remember(State::Empty);
 
         let stop_writer = Arc::new(AtomicBool::new(false));
@@ -393,7 +395,7 @@ mod tests {
         fs::write(&target, "text").expect("target");
         let link = link_dir.join("link.md");
         symlink(&target, &link).expect("symlink");
-        assert!(configure(&link, None));
+        assert!(configure(&link, None).is_some());
         let _ = remember(State::Content);
 
         fs::remove_file(&target).expect("delete target");
@@ -402,7 +404,7 @@ mod tests {
 
         // The render after the delete tick reaches configure with the
         // target still gone. It must keep watching the target directory.
-        assert!(configure(&link, None));
+        assert!(configure(&link, None).is_some());
 
         fs::write(&target, "").expect("recreate target");
         let reached = wait_for(State::Empty);
@@ -415,7 +417,7 @@ mod tests {
         fs::write(&first, "text").expect("first target");
         let link = link_dir.join("link2.md");
         symlink(&first, &link).expect("symlink");
-        assert!(configure(&link, None));
+        assert!(configure(&link, None).is_some());
         let _ = remember(State::Content);
 
         // Delete the target and repoint the link at a missing file in
@@ -426,7 +428,7 @@ mod tests {
         symlink(&second, &link).expect("repoint");
         let gone = wait_for(State::Problem(Problem::MissingFile));
         assert!(gone, "settle should notice the repoint");
-        assert!(configure(&link, None));
+        assert!(configure(&link, None).is_some());
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&second, "").expect("create second target");
@@ -443,7 +445,7 @@ mod tests {
         fs::create_dir(&parent_dir).expect("parent dir");
         let target = parent_dir.join("note.md");
         fs::write(&target, "text").expect("target");
-        assert!(configure(&target, None));
+        assert!(configure(&target, None).is_some());
         let _ = remember(State::Content);
 
         fs::rename(&parent_dir, &moved_dir).expect("move parent");
@@ -454,7 +456,7 @@ mod tests {
             .expect("delete moved target");
         let gone = wait_for(State::Problem(Problem::MissingFile));
         assert!(gone, "settle should notice the deletion");
-        assert!(configure(&target, None));
+        assert!(configure(&target, None).is_some());
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&target, "").expect("recreate target");
@@ -474,7 +476,7 @@ mod tests {
         let directory = test_context::temp_dir();
         let path = directory.join("note.md");
         fs::write(&path, "").expect("note");
-        assert!(configure(&path, None));
+        assert!(configure(&path, None).is_some());
         let modify = || Event::new(EventKind::Modify(ModifyKind::Any));
         let mut other = modify();
         other.paths = vec![directory.join("other.md")];
@@ -502,16 +504,16 @@ mod tests {
         let fixture = directory.join("note.md");
         fs::write(&fixture, "").expect("fixture note");
         let _ = remember(State::Content);
-        assert!(configure(&fixture, None));
-        assert!(!configure(&missing, None));
+        assert!(configure(&fixture, None).is_some());
+        assert!(configure(&missing, None).is_none());
         assert!(lock(&WATCHING).is_none());
         assert_eq!(seen(), Some(State::Content));
         let parent = missing.parent().expect("parent");
         fs::create_dir_all(parent).expect("parent dir");
-        assert!(configure(&missing, None));
+        assert!(configure(&missing, None).is_some());
         assert!(lock(&WATCHING).is_some());
         // Reconfiguring the same note only updates the section.
-        assert!(configure(&missing, Some("Todo")));
+        assert!(configure(&missing, Some("Todo")).is_some());
         let watching = lock(&WATCHING);
         let installed = watching.as_ref().expect("watching installed");
         assert_eq!(installed.source, missing);
