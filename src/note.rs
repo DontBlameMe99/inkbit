@@ -96,17 +96,10 @@ pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
         return TargetRef::None;
     }
     if trimmed == "~" || trimmed.starts_with("~/") {
-        let rest = trimmed.strip_prefix("~/").unwrap_or("");
-        return usable_home(var_os("HOME")).map_or(
-            TargetRef::NotAbsolute(trimmed),
-            |home| {
-                TargetRef::Owned(if trimmed == "~" {
-                    PathBuf::from(home)
-                } else {
-                    Path::new(&home).join(rest)
-                })
-            },
-        );
+        return usable_home(var_os("HOME"))
+            .map_or(TargetRef::NotAbsolute(trimmed), |home| {
+                TargetRef::Owned(under_home(&home, trimmed))
+            });
     }
     let path = Path::new(trimmed);
     if path.is_absolute() {
@@ -129,6 +122,16 @@ pub fn identity(path: &Path) -> Option<(u64, u64)> {
         .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
+fn under_home(home: &OsString, trimmed: &str) -> PathBuf {
+    if trimmed == "~" {
+        return PathBuf::from(home);
+    }
+    let rest = trimmed
+        .strip_prefix("~/")
+        .unwrap_or("")
+        .trim_start_matches('/');
+    Path::new(home).join(rest)
+}
 /// Identity of a file's contents for the scan cache. A write changes the
 /// size, the mtime, or the ctime at nanosecond resolution, and an atomic
 /// save changes the inode, so equal fingerprints mean equal contents.
@@ -396,7 +399,10 @@ impl<'a> Scan<'a> {
             && self.fence.is_none()
             && let Some(ch) = line.chars().next()
             && !ch.is_whitespace()
-            && !matches!(ch, '#' | '`' | '~' | '>' | '-' | '*' | '+' | '=')
+            && !matches!(
+                ch,
+                '#' | '`' | '~' | '>' | '-' | '*' | '+' | '=' | '_'
+            )
             && !ch.is_ascii_digit()
         {
             self.mark_pending(line);
@@ -595,7 +601,11 @@ pub fn normalized_section(raw: &str) -> Option<&str> {
     if trimmed.chars().all(|value| value == '#' || value == '=') {
         return None;
     }
-    let after = trimmed.trim_start_matches(['#', '=']);
+    let after = match trimmed.chars().next() {
+        Some('#') => trimmed.trim_start_matches('#'),
+        Some('=') => trimmed.trim_start_matches('='),
+        _ => trimmed,
+    };
     let dropped = after.len() < trimmed.len() && after.starts_with([' ', '\t']);
     let text = if dropped { after.trim() } else { trimmed };
     let stripped = if dropped && trimmed.starts_with('#') {
@@ -615,7 +625,10 @@ const fn is_ascii_ws(byte: u8) -> bool {
 }
 
 fn fence_run(line: &str) -> Option<FenceRun<'_>> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(' ');
+    if line.len().saturating_sub(trimmed.len()) > 3 {
+        return None;
+    }
     let marker = *trimmed.as_bytes().first()?;
     if marker != b'`' && marker != b'~' {
         return None;
@@ -662,6 +675,9 @@ fn is_setext_candidate_ascii(line: &[u8]) -> bool {
     if is_block_start(line.get(indent..).unwrap_or(&[])) {
         return false;
     }
+    if is_thematic_break(line.get(indent..).unwrap_or(&[])) {
+        return false;
+    }
     setext_depth_ascii(line).is_none()
 }
 
@@ -683,6 +699,24 @@ fn is_block_start(rest: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_thematic_break(rest: &[u8]) -> bool {
+    let Some(&marker) = rest.first() else {
+        return false;
+    };
+    if !matches!(marker, b'*' | b'-' | b'_') {
+        return false;
+    }
+    let mut count = 0_usize;
+    for byte in rest {
+        if *byte == marker {
+            count = count.saturating_add(1);
+        } else if !matches!(*byte, b' ' | b'\t') {
+            return false;
+        }
+    }
+    count >= 3
 }
 
 fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
@@ -741,6 +775,8 @@ mod tests {
     #[test]
     fn heading_settings_and_paths_resolve() {
         assert_eq!(normalized_section("  ## Todo  "), Some("Todo"));
+        assert_eq!(normalized_section("#= Todo"), Some("#= Todo"));
+        assert_eq!(normalized_section("=# Todo"), Some("=# Todo"));
         assert_eq!(normalized_section("= Later"), Some("Later"));
         assert_eq!(normalized_section("#hashtag"), Some("#hashtag"));
         assert_eq!(normalized_section("## Todo ##"), Some("Todo"));
@@ -755,6 +791,18 @@ mod tests {
         assert_eq!(
             usable_home(Some(OsString::from("/home/test"))),
             Some(OsString::from("/home/test"))
+        );
+        assert_eq!(
+            under_home(&OsString::from("/home/test"), "~//notes.md"),
+            PathBuf::from("/home/test/notes.md")
+        );
+        assert_eq!(
+            under_home(&OsString::from("/home/test"), "~/notes.md"),
+            PathBuf::from("/home/test/notes.md")
+        );
+        assert_eq!(
+            under_home(&OsString::from("/home/test"), "~"),
+            PathBuf::from("/home/test")
         );
     }
 
@@ -793,6 +841,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one table row per corpus case")]
     fn heading_corpus() {
         use Kind::{Markdown as M, Plain as P, Typst as T};
         use State::{Content, Empty};
@@ -873,6 +922,20 @@ mod tests {
         // A BOM does not hide the first heading.
         check("\u{feff}## Todo\nx\n", M, Some("Todo"), Content);
         check("\u{feff}\n", P, None, Empty);
+        // A BOM after blank lines is not a file BOM.
+        check("\n\u{feff}## Todo\nx\n", M, Some("Todo"), missing);
+        check("\n\u{feff}", P, None, Content);
+        // Fences follow the three-space indent rule.
+        check("    ```\n## Todo\nx\n", M, Some("Todo"), Content);
+        check("\t```\n## Todo\nx\n", M, Some("Todo"), Content);
+        check("   ```\n## Todo\nx\n", M, Some("Todo"), missing);
+        check("```\ncode\n    ```\n## Todo\nx\n", M, Some("Todo"), missing);
+        check("```\ncode\n   ```\n## Todo\nx\n", M, Some("Todo"), Content);
+        // Thematic breaks are not setext titles.
+        check("***\n===\nx\n", M, Some("***"), missing);
+        check("## Todo\n***\n===\nx\n", M, Some("Todo"), Content);
+        check("___\n---\nx\n", M, Some("___"), missing);
+        check("_Todo\n===\nx\n", M, Some("_Todo"), Content);
     }
 
     #[test]
