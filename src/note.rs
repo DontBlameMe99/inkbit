@@ -70,15 +70,6 @@ pub enum Problem {
     Unreadable,
 }
 
-/// The configured path, before any file access.
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Target {
-    None,
-    Path(PathBuf),
-    NotAbsolute(String),
-}
-
 /// The configured path, borrowed where the setting allows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TargetRef<'a> {
@@ -95,18 +86,6 @@ impl TargetRef<'_> {
             Self::Path(path) => Some(path),
             Self::Owned(path) => Some(path.as_path()),
         }
-    }
-}
-
-#[cfg(test)]
-/// Resolves the configured path. `~/` is expanded, anything else must be
-/// absolute, because the helper's working directory is not the user's home.
-pub fn resolve(raw: &str) -> Target {
-    match resolve_ref(raw) {
-        TargetRef::None => Target::None,
-        TargetRef::Path(path) => Target::Path(path.to_path_buf()),
-        TargetRef::Owned(path) => Target::Path(path),
-        TargetRef::NotAbsolute(value) => Target::NotAbsolute(value.to_owned()),
     }
 }
 
@@ -487,8 +466,9 @@ impl<'a> Scan<'a> {
         if self.level.is_some_and(|level| depth <= level) {
             return Some(State::Empty);
         }
-        let found = self.name.is_some_and(|name| same_heading(title, name));
-        if self.level.is_none() && found {
+        if self.level.is_none()
+            && self.name.is_some_and(|name| fold(title) == fold(name))
+        {
             self.level = Some(depth);
         }
         None
@@ -503,10 +483,6 @@ impl<'a> Scan<'a> {
             State::Empty
         }
     }
-}
-
-fn same_heading(found: &str, wanted: &str) -> bool {
-    fold(found) == fold(wanted)
 }
 
 /// Case folding for matching, with whitespace runs collapsed. Lowercasing
@@ -746,11 +722,8 @@ mod tests {
 
     #[test]
     fn resolve_rejects_relative_paths_and_bad_homes() {
-        assert_eq!(
-            resolve("notes.md"),
-            Target::NotAbsolute("notes.md".to_owned())
-        );
-        assert!(matches!(resolve("/tmp/note.md"), Target::Path(_)));
+        assert_eq!(resolve_ref("notes.md"), TargetRef::NotAbsolute("notes.md"));
+        assert!(matches!(resolve_ref("/tmp/note.md"), TargetRef::Path(_)));
         assert_eq!(usable_home(Some(OsString::from(""))), None);
         assert_eq!(usable_home(Some(OsString::from("relative"))), None);
         assert_eq!(usable_home(None), None);

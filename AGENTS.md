@@ -1,6 +1,6 @@
 # Inkbit
 
-Inkbit is a minimal timer plugin for Noctalia, written in Rust with
+Inkbit is a minimal bar indicator plugin for Noctalia, written in Rust with
 [noctalia-rs](https://github.com/lumi673/noctalia-rs). It puts an indicator in
 the bar when a note has specific content, and it should feel obvious to use.
 
@@ -9,11 +9,11 @@ the bar when a note has specific content, and it should feel obvious to use.
 ### Performance
 
 Lots of plugins have gotten bogged down with bad tech decisions and "slop". We
-have not, and we're proud of how light Inkbit is. A timer lives in the bar and
-runs all day, so it must cost almost nothing while it counts down. We regularly
+have not, and we're proud of how light Inkbit is. The indicator lives in the bar
+and runs all day, so it must cost almost nothing while it runs. We regularly
 audit for performance regressions, often caused by redrawing an indicator that
 did not change, waking the service more often than the text on screen changes,
-and slow rendering of the panel. Make sure all changes are considerate of
+and slow rendering of the bar. Make sure all changes are considerate of
 performance impact. The render cache in `widget.rs` and the watcher in
 `watch.rs` exist for this reason: do not bypass them.
 
@@ -91,7 +91,7 @@ doc files.
   `inkbit/plugin.toml` and `catalog.toml` must match. Keep the license in
   `catalog.toml` and the package in sync.
 - When anything will become public, be it screenshots, GIFs in PRs, or other
-  sources of media, **always** use fabricated demo timers.
+  sources of media, **always** use fabricated demo notes.
 
 ## Verification
 
