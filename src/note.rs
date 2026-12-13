@@ -15,11 +15,11 @@ use std::mem::take;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::from_utf8;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use memchr::memchr2;
 
-/// The dialect for `path`. Only `.md`, `.markdown`, and `.typ` are markup.
+use crate::lock;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Markdown,
@@ -71,6 +71,7 @@ pub enum Problem {
 }
 
 /// The configured path, before any file access.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Target {
     None,
@@ -78,7 +79,6 @@ pub enum Target {
     NotAbsolute(String),
 }
 
-/// The configured path, borrowed where the setting allows it.
 /// The configured path, borrowed where the setting allows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TargetRef<'a> {
@@ -98,6 +98,7 @@ impl TargetRef<'_> {
     }
 }
 
+#[cfg(test)]
 /// Resolves the configured path. `~/` is expanded, anything else must be
 /// absolute, because the helper's working directory is not the user's home.
 pub fn resolve(raw: &str) -> Target {
@@ -141,6 +142,13 @@ pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
 /// path, so `~` stays unresolved instead of producing a relative one.
 fn usable_home(home: Option<OsString>) -> Option<OsString> {
     home.filter(|value| Path::new(value).is_absolute())
+}
+
+/// The `(dev, ino)` identity of the file at `path`, if it can be stat-ed.
+pub fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Identity of a file's contents for the scan cache. A write changes the
@@ -191,7 +199,7 @@ fn cache_lookup(
     kind: Kind,
     fingerprint: &Fingerprint,
 ) -> Option<State> {
-    let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let cache = lock(&CACHE);
     let entry = cache.as_ref()?;
     if entry.path == path
         && entry.section.as_deref() == section
@@ -210,7 +218,7 @@ fn cache_store(
     fingerprint: Fingerprint,
     state: State,
 ) {
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = lock(&CACHE);
     *cache = Some(Cached {
         path: path.to_path_buf(),
         section: section.map(str::to_owned),
@@ -283,8 +291,9 @@ fn scan_with_buffer(
     };
     let mut scan = Scan::new(kind, section);
     let mut partial: Vec<u8> = Vec::new();
-    let mut partial_ascii = true;
-    let mut ascii_mode = true;
+    // A CR at the end of a chunk waits for the next byte, which shows
+    // whether it ended a CRLF or a lone CR line.
+    let mut held_cr = false;
     loop {
         let count = match file.read(buffer) {
             Ok(0) => break,
@@ -294,136 +303,49 @@ fn scan_with_buffer(
         let Some(chunk) = buffer.get(..count) else {
             return State::Problem(Problem::Unreadable);
         };
-        match handle_chunk(
-            &mut scan,
-            &mut partial,
-            &mut partial_ascii,
-            &mut ascii_mode,
-            chunk,
-        ) {
-            Ok(Some(state)) => return state,
-            Ok(None) => {}
-            Err(()) => return State::Problem(Problem::Unreadable),
+        let mut pos = 0_usize;
+        if held_cr {
+            if let Some(state) = scan.line_bytes(&partial) {
+                return state;
+            }
+            partial.clear();
+            held_cr = false;
+            if chunk.first() == Some(&b'\n') {
+                pos = 1;
+            }
+        }
+        while pos < chunk.len() {
+            let rest = chunk.get(pos..).unwrap_or(&[]);
+            let Some(found) = memchr2(b'\r', b'\n', rest) else {
+                partial.extend_from_slice(rest);
+                break;
+            };
+            let end = pos.saturating_add(found);
+            if chunk.get(end) == Some(&b'\r')
+                && end == chunk.len().saturating_sub(1)
+            {
+                partial.extend_from_slice(chunk.get(pos..end).unwrap_or(&[]));
+                held_cr = true;
+                break;
+            }
+            partial.extend_from_slice(chunk.get(pos..end).unwrap_or(&[]));
+            if let Some(state) = scan.line_bytes(&partial) {
+                return state;
+            }
+            partial.clear();
+            pos = end.saturating_add(1);
+            if chunk.get(end) == Some(&b'\r') && chunk.get(pos) == Some(&b'\n')
+            {
+                pos = pos.saturating_add(1);
+            }
         }
     }
-    if !partial.is_empty() {
-        match scan.line_bytes(&partial, partial_ascii) {
-            Ok(Some(state)) => return state,
-            Ok(None) => {}
-            Err(()) => return State::Problem(Problem::Unreadable),
-        }
+    if (held_cr || !partial.is_empty())
+        && let Some(state) = scan.line_bytes(&partial)
+    {
+        return state;
     }
     scan.finish()
-}
-
-fn handle_chunk(
-    scan: &mut Scan<'_>,
-    partial: &mut Vec<u8>,
-    partial_ascii: &mut bool,
-    ascii_mode: &mut bool,
-    chunk: &[u8],
-) -> Result<Option<State>, ()> {
-    if scan.pending.is_empty()
-        && partial.last() != Some(&b'\r')
-        && chunk.iter().all(|byte| is_ascii_ws(*byte))
-        && partial.iter().all(|byte| is_ascii_ws(*byte))
-    {
-        // Keep the trailing whitespace as the next line's start, so a
-        // whitespace run crossing the chunk boundary keeps its indent.
-        // Blank lines are skipped here, so this path is off while a setext
-        // candidate is pending: a blank line would discard it.
-        match chunk
-            .iter()
-            .rposition(|byte| *byte == b'\n' || *byte == b'\r')
-        {
-            Some(index) => {
-                partial.clear();
-                let rest = chunk.get(index.saturating_add(1)..).unwrap_or(&[]);
-                partial.extend_from_slice(rest);
-            }
-            None => partial.extend_from_slice(chunk),
-        }
-        return Ok(None);
-    }
-    let chunk_ascii = *ascii_mode && chunk.is_ascii();
-    if *ascii_mode && !chunk_ascii {
-        *ascii_mode = false;
-    }
-    process_chunk(scan, partial, partial_ascii, chunk, chunk_ascii)
-}
-
-fn process_chunk(
-    scan: &mut Scan<'_>,
-    partial: &mut Vec<u8>,
-    partial_ascii: &mut bool,
-    chunk: &[u8],
-    chunk_ascii: bool,
-) -> Result<Option<State>, ()> {
-    let mut pos = 0_usize;
-    // A CR at the end of the last chunk stays in `partial` until this chunk
-    // shows whether an LF follows it. Feed that line first.
-    if partial.last() == Some(&b'\r') {
-        let result = scan.line_bytes(partial, *partial_ascii);
-        partial.clear();
-        *partial_ascii = true;
-        match result {
-            Ok(Some(state)) => return Ok(Some(state)),
-            Ok(None) => {}
-            Err(()) => return Err(()),
-        }
-        if chunk.first() == Some(&b'\n') {
-            pos = 1;
-        }
-    }
-    while pos < chunk.len() {
-        let rest = chunk.get(pos..).unwrap_or(&[]);
-        let Some(found) = memchr2(b'\r', b'\n', rest) else {
-            break;
-        };
-        let end = pos.saturating_add(found);
-        // Keep a trailing CR in `partial` for the next chunk.
-        if chunk.get(end) == Some(&b'\r')
-            && end == chunk.len().saturating_sub(1)
-        {
-            break;
-        }
-        let Some(line) = chunk.get(pos..end) else {
-            return Err(());
-        };
-        match feed_line(scan, partial, partial_ascii, line, chunk_ascii) {
-            Ok(Some(state)) => return Ok(Some(state)),
-            Ok(None) => {}
-            Err(()) => return Err(()),
-        }
-        pos = end.saturating_add(1);
-        if chunk.get(end) == Some(&b'\r') && chunk.get(pos) == Some(&b'\n') {
-            pos = pos.saturating_add(1);
-        }
-    }
-    let rest = chunk.get(pos..).unwrap_or(&[]);
-    partial.extend_from_slice(rest);
-    if !chunk_ascii {
-        *partial_ascii = false;
-    }
-    Ok(None)
-}
-
-fn feed_line(
-    scan: &mut Scan<'_>,
-    partial: &mut Vec<u8>,
-    partial_ascii: &mut bool,
-    line: &[u8],
-    chunk_ascii: bool,
-) -> Result<Option<State>, ()> {
-    if partial.is_empty() {
-        scan.line_bytes(line, chunk_ascii)
-    } else {
-        partial.extend_from_slice(line);
-        let result = scan.line_bytes(partial, *partial_ascii && chunk_ascii);
-        partial.clear();
-        *partial_ascii = true;
-        result
-    }
 }
 
 /// Reports whether `text` holds content, optionally only under `section`.
@@ -432,10 +354,8 @@ pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut scan = Scan::new(kind, section);
     for line in normalized.lines() {
-        match scan.line_bytes(line.as_bytes(), false) {
-            Ok(Some(state)) => return state,
-            Ok(None) => {}
-            Err(()) => return State::Problem(Problem::Unreadable),
+        if let Some(state) = scan.line_bytes(line.as_bytes()) {
+            return state;
         }
     }
     scan.finish()
@@ -449,7 +369,6 @@ struct Fence {
 }
 
 type FenceRun<'a> = (u8, usize, &'a str);
-type FenceRunAscii<'a> = (u8, usize, &'a [u8]);
 
 struct Scan<'a> {
     kind: Kind,
@@ -460,12 +379,6 @@ struct Scan<'a> {
     // Trimmed previous line that a setext underline would make a heading.
     // Empty when there is no candidate. Reused across lines.
     pending: String,
-}
-
-/// What the first byte of a line decides, if anything.
-enum FirstByte {
-    Fallthrough,
-    Settled(Option<State>),
 }
 
 impl<'a> Scan<'a> {
@@ -513,13 +426,9 @@ impl<'a> Scan<'a> {
         None
     }
 
-    /// `line` without its terminator. A non-ASCII line goes through the
-    /// `str` path, so invalid UTF-8 is reported exactly as `lines` did.
-    fn line_bytes(
-        &mut self,
-        raw: &[u8],
-        ascii: bool,
-    ) -> Result<Option<State>, ()> {
+    /// `line` without its terminator. Invalid UTF-8 settles as unreadable,
+    /// so a state settled before bad bytes still wins.
+    fn line_bytes(&mut self, raw: &[u8]) -> Option<State> {
         let line = match raw.last() {
             Some(b'\r') => {
                 raw.get(..raw.len().saturating_sub(1)).unwrap_or(&[])
@@ -532,67 +441,17 @@ impl<'a> Scan<'a> {
                 && let Some(depth) = setext_depth_ascii(line)
             {
                 let title = take(&mut self.pending);
-                return Ok(self.heading(depth, &title));
+                return self.heading(depth, &title);
             }
             self.pending.clear();
             if self.level.is_some() {
-                return Ok(Some(State::Content));
+                return Some(State::Content);
             }
         }
-        if ascii || line.is_ascii() {
-            Ok(self.line_ascii(line))
-        } else {
-            from_utf8(line)
-                .ok()
-                .map_or(Err(()), |text| Ok(self.line(text)))
-        }
-    }
-
-    fn line_ascii(&mut self, mut line: &[u8]) -> Option<State> {
-        if self.first {
-            self.first = false;
-            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
-        }
-        if self.name.is_none() {
-            return match line.first() {
-                Some(byte) if !is_ascii_ws(*byte) => Some(State::Content),
-                _ => (!is_blank_ascii(line)).then_some(State::Content),
-            };
-        }
-        if !self.kind.markup() {
-            return Some(State::Problem(Problem::MissingHeading));
-        }
-        if matches!(line.first(), Some(byte) if is_ascii_ws(*byte))
-            && is_blank_ascii(line)
-        {
-            return None;
-        }
-        // Fast dispatch on the first byte. Anything that could be a heading,
-        // a fence, or indented content falls through to the full checks.
-        if let FirstByte::Settled(state) = self.first_byte_decides(line) {
-            return state;
-        }
-        if self.fence_line_ascii(line) {
-            return None;
-        }
-        if self.fence.is_none()
-            && let Some((depth, title)) = parse_heading_ascii(line, self.kind)
-        {
-            let text = from_utf8(title).ok()?;
-            return self.heading(depth, text);
-        }
-        if self.kind == Kind::Markdown
-            && self.fence.is_none()
-            && is_setext_candidate_ascii(line)
-        {
-            let text = from_utf8(trim_ascii(line)).ok()?;
-            self.pending.push_str(text);
-            return None;
-        }
-        if self.level.is_some() && !is_blank_ascii(line) {
-            return Some(State::Content);
-        }
-        None
+        from_utf8(line)
+            .map_or(Some(State::Problem(Problem::Unreadable)), |text| {
+                self.line(text)
+            })
     }
 
     /// Updates fence state for a `str` line. Returns whether the line is a
@@ -604,16 +463,6 @@ impl<'a> Scan<'a> {
         match self.fence.take() {
             Some(open) => self.close_fence(open, run),
             None => self.open_fence(run),
-        }
-    }
-
-    fn fence_line_ascii(&mut self, line: &[u8]) -> bool {
-        let Some(run) = fence_run_ascii(line) else {
-            return false;
-        };
-        match self.fence.take() {
-            Some(open) => self.close_fence_ascii(open, run),
-            None => self.open_fence_ascii(run),
         }
     }
 
@@ -632,56 +481,6 @@ impl<'a> Scan<'a> {
         }
         self.fence = Some(Fence { marker, len });
         true
-    }
-
-    fn close_fence_ascii(
-        &mut self,
-        open: Fence,
-        run: FenceRunAscii<'_>,
-    ) -> bool {
-        let (marker, len, rest) = run;
-        let closes = open.marker == marker
-            && len >= open.len
-            && rest.iter().all(|byte| is_ascii_ws(*byte));
-        self.fence = (!closes).then_some(open);
-        closes
-    }
-
-    fn open_fence_ascii(&mut self, run: FenceRunAscii<'_>) -> bool {
-        let (marker, len, rest) = run;
-        if marker == b'`' && rest.contains(&b'`') {
-            return false;
-        }
-        self.fence = Some(Fence { marker, len });
-        true
-    }
-
-    /// The settled state when the first byte alone decides this line.
-    /// `Fallthrough` means the full fence and heading checks need to run.
-    fn first_byte_decides(&self, line: &[u8]) -> FirstByte {
-        let Some(first) = line.first().copied() else {
-            return FirstByte::Fallthrough;
-        };
-        if self.kind == Kind::Markdown {
-            // Any Markdown line could be a setext title, and the line after
-            // it decides whether it was content or a heading.
-            return FirstByte::Fallthrough;
-        }
-        if self.level.is_some()
-            && !is_ascii_ws(first)
-            && !matches!(first, b'#' | b'=' | b'`' | b'~')
-        {
-            return FirstByte::Settled(Some(State::Content));
-        }
-        if self.level.is_some() {
-            return FirstByte::Fallthrough;
-        }
-        match first {
-            b'#' if self.kind == Kind::Markdown => FirstByte::Fallthrough,
-            b'=' if self.kind == Kind::Typst => FirstByte::Fallthrough,
-            b'`' | b'~' | b' ' | b'\t' | 0x0B | 0x0C => FirstByte::Fallthrough,
-            _ => FirstByte::Settled(None),
-        }
     }
 
     fn heading(&mut self, depth: usize, title: &str) -> Option<State> {
@@ -758,30 +557,6 @@ const fn is_ascii_ws(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
-fn is_blank_ascii(line: &[u8]) -> bool {
-    line.iter().all(|byte| is_ascii_ws(*byte))
-}
-
-fn trim_ascii_start(line: &[u8]) -> &[u8] {
-    let start = line
-        .iter()
-        .position(|byte| !is_ascii_ws(*byte))
-        .unwrap_or(line.len());
-    line.get(start..).unwrap_or(&[])
-}
-
-fn trim_ascii_end(line: &[u8]) -> &[u8] {
-    let end = line
-        .iter()
-        .rposition(|byte| !is_ascii_ws(*byte))
-        .map_or(0, |index| index.saturating_add(1));
-    line.get(..end).unwrap_or(&[])
-}
-
-fn trim_ascii(line: &[u8]) -> &[u8] {
-    trim_ascii_end(trim_ascii_start(line))
-}
-
 fn fence_run(line: &str) -> Option<FenceRun<'_>> {
     let trimmed = line.trim_start();
     let marker = *trimmed.as_bytes().first()?;
@@ -789,19 +564,6 @@ fn fence_run(line: &str) -> Option<FenceRun<'_>> {
         return None;
     }
     let len = trimmed.bytes().take_while(|byte| *byte == marker).count();
-    if len < 3 {
-        return None;
-    }
-    Some((marker, len, trimmed.get(len..)?))
-}
-
-fn fence_run_ascii(line: &[u8]) -> Option<FenceRunAscii<'_>> {
-    let trimmed = trim_ascii_start(line);
-    let marker = *trimmed.first()?;
-    if marker != b'`' && marker != b'~' {
-        return None;
-    }
-    let len = trimmed.iter().take_while(|byte| **byte == marker).count();
     if len < 3 {
         return None;
     }
@@ -833,11 +595,6 @@ fn is_setext_candidate(line: &str) -> bool {
 }
 
 fn is_setext_candidate_ascii(line: &[u8]) -> bool {
-    if line.first().is_none_or(|byte| is_ascii_ws(*byte))
-        && is_blank_ascii(line)
-    {
-        return false;
-    }
     let indent = line.iter().take_while(|byte| **byte == b' ').count();
     if indent > 3 {
         return false;
@@ -905,59 +662,6 @@ fn parse_heading(line: &str, kind: Kind) -> Option<(usize, &str)> {
         after.trim()
     };
     Some((depth, text))
-}
-
-fn parse_heading_ascii(line: &[u8], kind: Kind) -> Option<(usize, &[u8])> {
-    let (trimmed, marker) = match kind {
-        Kind::Markdown => {
-            let indent = line.iter().take_while(|byte| **byte == b' ').count();
-            if indent > 3 {
-                return None;
-            }
-            (line.get(indent..)?, b'#')
-        }
-        Kind::Typst => {
-            if matches!(line.first(), Some(b' ' | b'\t')) {
-                return None;
-            }
-            (line, b'=')
-        }
-        Kind::Plain => return None,
-    };
-    let depth = trimmed.iter().take_while(|byte| **byte == marker).count();
-    if depth == 0 || (matches!(kind, Kind::Markdown) && depth > 6) {
-        return None;
-    }
-    let after = trimmed.get(depth..)?;
-    if after.is_empty() {
-        return Some((depth, b"".as_slice()));
-    }
-    if !matches!(after.first(), Some(b' ' | b'\t')) {
-        return None;
-    }
-    let text = if matches!(kind, Kind::Markdown) {
-        strip_closing_hashes_ascii(trim_ascii(after))
-    } else {
-        trim_ascii(after)
-    };
-    Some((depth, text))
-}
-
-fn strip_closing_hashes_ascii(text: &[u8]) -> &[u8] {
-    let end = text
-        .iter()
-        .rposition(|byte| *byte != b'#')
-        .map_or(0, |index| index.saturating_add(1));
-    if end == text.len() {
-        return text;
-    }
-    let before = text.get(..end).unwrap_or(&[]);
-    if before.is_empty() || before.last().is_some_and(|byte| is_ascii_ws(*byte))
-    {
-        trim_ascii_end(before)
-    } else {
-        text
-    }
 }
 
 fn strip_closing_hashes(text: &str) -> &str {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when catalog.toml disagrees with a plugin manifest."""
+"""Fail when catalog.toml disagrees with inkbit/plugin.toml."""
 
 import sys
 import tomllib
@@ -20,7 +20,6 @@ FIELDS = (
 )
 
 MISSING = object()
-
 DEFAULTS = {
     "deprecated": False,
     "dependencies": [],
@@ -36,48 +35,41 @@ def load(path):
 
 def main(root):
     catalog_path = root / "catalog.toml"
-    if not catalog_path.is_file():
-        print(f"error: {catalog_path} is missing", file=sys.stderr)
-        return 1
+    manifest_path = root / "inkbit" / "plugin.toml"
+    for path in (catalog_path, manifest_path):
+        if not path.is_file():
+            print(f"error: {path} is missing", file=sys.stderr)
+            return 1
 
-    entries = {}
-    for entry in load(catalog_path).get("plugin", []):
-        entries.setdefault(entry.get("id"), []).append(entry)
+    entries = load(catalog_path).get("plugin", [])
+    if len(entries) != 1:
+        print(
+            f"error: catalog.toml has {len(entries)} entries, expected 1",
+            file=sys.stderr,
+        )
+        return 1
+    entry = entries[0]
+    manifest = load(manifest_path)
 
     errors = []
-    manifests = sorted(root.glob("*/plugin.toml"))
-    catalogued = set()
-
-    for manifest_path in manifests:
-        manifest = load(manifest_path)
-        plugin_id = manifest.get("id")
-        matches = entries.get(plugin_id, [])
-        if len(matches) != 1:
-            errors.append(f"catalog.toml has {len(matches)} entries for {plugin_id!r}")
-            continue
-        catalogued.add(plugin_id)
-        for field in FIELDS:
-            value = manifest.get(field, DEFAULTS.get(field, MISSING))
-            if field not in matches[0]:
-                errors.append(f"catalog.toml entry {plugin_id}: missing {field!r}")
-            elif value is MISSING:
-                errors.append(f"{manifest_path}: missing {field!r}")
-            elif matches[0][field] != value:
-                errors.append(
-                    f"{plugin_id}: {field} is {matches[0][field]!r} in catalog.toml "
-                    f"but {value!r} in {manifest_path}"
-                )
-
-    for plugin_id in entries:
-        if plugin_id not in catalogued:
-            errors.append(f"catalog.toml entry {plugin_id!r} has no plugin manifest")
+    for field in FIELDS:
+        value = manifest.get(field, DEFAULTS.get(field, MISSING))
+        if field not in entry:
+            errors.append(f"catalog.toml entry: missing {field!r}")
+        elif value is MISSING:
+            errors.append(f"{manifest_path}: missing {field!r}")
+        elif entry[field] != value:
+            errors.append(
+                f"catalog.toml entry {field!r} is {entry[field]!r} "
+                f"but {manifest_path} has {value!r}"
+            )
 
     if errors:
         for error in errors:
             print(f"error: {error}", file=sys.stderr)
         return 1
 
-    print(f"Catalog matches {len(manifests)} plugin manifest(s).")
+    print("Catalog matches inkbit/plugin.toml.")
     return 0
 
 
