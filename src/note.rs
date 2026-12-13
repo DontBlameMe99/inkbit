@@ -666,10 +666,7 @@ mod tests {
         assert_eq!(normalized_section("   "), None);
         assert_eq!(normalized_section("##"), None);
         assert_eq!(normalized_section("="), None);
-        assert_eq!(
-            resolve_ref("notes.md"),
-            TargetRef::NotAbsolute("notes.md")
-        );
+        assert_eq!(resolve_ref("notes.md"), TargetRef::NotAbsolute("notes.md"));
         assert!(matches!(resolve_ref("/tmp/note.md"), TargetRef::Path(_)));
         assert_eq!(usable_home(Some(OsString::from(""))), None);
         assert_eq!(usable_home(Some(OsString::from("relative"))), None);
