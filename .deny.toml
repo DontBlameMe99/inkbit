@@ -7,15 +7,11 @@ yanked = "deny"
 unmaintained = "workspace"
 unsound = "workspace"
 
-ignore = []
 
 [bans]
 multiple-versions = "warn"
 highlight = "all"
 
-deny = []
-skip = []
-skip-tree = []
 
 [licenses]
 confidence-threshold = 0.95
@@ -49,4 +45,3 @@ unknown-git = "deny"
 
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
-allow-git = []

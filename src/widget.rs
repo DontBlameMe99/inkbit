@@ -5,7 +5,6 @@
 //! change arrives as a normal config event and the state tick stays the only
 //! push path from the watcher.
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -31,7 +30,7 @@ const RETRY_INTERVAL_MS: u64 = 30_000;
     clippy::struct_excessive_bools,
     reason = "watch_failed and hide_empty say different things about the bar"
 )]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 struct Drawn {
     state: State,
     glyph: String,
@@ -40,10 +39,9 @@ struct Drawn {
     watch_failed: bool,
     source: String,
     hide_empty: bool,
-    generation: u64,
 }
 
-static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
+static DRAWN: Mutex<Option<(Drawn, u64)>> = Mutex::new(None);
 
 /// Handles one widget event.
 ///
@@ -109,7 +107,7 @@ fn launch(command: &str, path: &Path) -> bool {
 }
 
 fn render(ctx: &Context, force: bool) -> Vec<Op> {
-    let raw_cow = ctx.config_str("path").unwrap_or(Cow::Borrowed(""));
+    let raw_cow = ctx.config_str("path").unwrap_or_default();
     let raw = &raw_cow;
     let glyph_cow = ctx.config_str("glyph");
     let glyph = glyph_cow
@@ -137,7 +135,6 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         watch_failed,
         source: raw.trim().to_owned(),
         hide_empty,
-        generation,
     };
 
     let interval = if drawn.watch_failed {
@@ -146,9 +143,9 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
         IDLE_INTERVAL_MS
     };
     let mut cache = lock(&DRAWN);
-    if !force && cache.as_ref().is_some_and(|cached| same(cached, &drawn)) {
-        if let Some(cached) = cache.as_mut() {
-            cached.generation = drawn.generation;
+    if !force && cache.as_ref().is_some_and(|(cached, _)| *cached == drawn) {
+        if let Some((_, cached_generation)) = cache.as_mut() {
+            *cached_generation = generation;
         }
         return vec![Op::set_interval(interval)];
     }
@@ -157,7 +154,7 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     if drawn.watch_failed {
         ops.push(Op::log_static("inkbit: could not watch the note"));
     }
-    *cache = Some(drawn);
+    *cache = Some((drawn, generation));
     ops
 }
 
@@ -178,11 +175,11 @@ fn observe(
         };
         return (state, false, watch::generation());
     };
-    let watching = watch::configure(path, heading);
+    let watch_failed = !watch::configure(path, heading);
     let generation = watch::generation();
     let state = note::read(path, heading);
     let _ = watch::remember(state);
-    (state, !watching, generation)
+    (state, watch_failed, generation)
 }
 /// Whether the last drawn frame still matches this render, checked against
 /// borrowed config values so an unchanged render allocates nothing. The
@@ -195,26 +192,16 @@ fn unchanged(
     hide_empty: bool,
 ) -> bool {
     let cache = lock(&DRAWN);
-    let Some(drawn) = cache.as_ref() else {
+    let Some((drawn, generation)) = cache.as_ref() else {
         return false;
     };
     !drawn.watch_failed
-        && drawn.generation == watch::generation()
+        && *generation == watch::generation()
         && drawn.hide_empty == hide_empty
         && drawn.glyph == glyph
         && drawn.heading.as_deref() == heading
         && drawn.source == source
         && color_matches(ctx, &drawn.color, drawn.state)
-}
-
-fn same(left: &Drawn, right: &Drawn) -> bool {
-    left.state == right.state
-        && left.glyph == right.glyph
-        && left.heading == right.heading
-        && left.color == right.color
-        && left.watch_failed == right.watch_failed
-        && left.source == right.source
-        && left.hide_empty == right.hide_empty
 }
 
 fn color_matches(ctx: &Context, color: &str, state: State) -> bool {
@@ -333,11 +320,19 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::MutexGuard;
 
     use noctalia_rs::Value;
 
     use super::*;
     use crate::test_context;
+
+    fn fresh() -> (MutexGuard<'static, ()>, PathBuf) {
+        let guard = test_context::lock();
+        reset();
+        let directory = test_context::temp_dir();
+        (guard, directory)
+    }
 
     fn note(directory: &Path, name: &str, text: &str) -> PathBuf {
         let path = directory.join(name);
@@ -375,11 +370,15 @@ mod tests {
             .any(|op| matches!(op, Op::BarVisible { visible: true }))
     }
 
+    fn has_interval(ops: &[Op], ms: u64) -> bool {
+        ops.iter().any(
+            |op| matches!(op, Op::SetInterval { ms: found } if *found == ms),
+        )
+    }
+
     #[test]
     fn content_shows_the_glyph_in_primary() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = note(&directory, "note.md", "hello\n");
 
         let ops = update(&context(&path, false)).expect("render");
@@ -387,9 +386,7 @@ mod tests {
         assert_eq!(props["name"], json!("note"));
         assert_eq!(props["color"], json!("primary"));
         assert!(visible(&ops));
-        assert!(ops.iter().any(|op| {
-            matches!(op, Op::SetInterval { ms } if *ms == IDLE_INTERVAL_MS)
-        }));
+        assert!(has_interval(&ops, IDLE_INTERVAL_MS));
         let text = serde_json::to_value(&ops).expect("ops").to_string();
         assert!(text.contains("Has content"));
         assert!(text.contains("Open note"));
@@ -417,9 +414,7 @@ mod tests {
 
     #[test]
     fn an_empty_note_is_dimmed() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = note(&directory, "note.md", "\n  \n");
 
         let ops = update(&context(&path, false)).expect("render");
@@ -433,9 +428,7 @@ mod tests {
 
     #[test]
     fn the_empty_note_can_be_hidden() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = note(&directory, "note.md", "");
 
         let ops = update(&context(&path, true)).expect("render");
@@ -446,9 +439,7 @@ mod tests {
 
     #[test]
     fn a_missing_heading_is_an_error() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = note(&directory, "note.md", "## Other\nx\n");
         let ctx = context_with(&path, false, "Todo");
 
@@ -459,8 +450,7 @@ mod tests {
 
     #[test]
     fn no_path_hides_the_widget() {
-        let _guard = test_context::lock();
-        reset();
+        let (_guard, _directory) = fresh();
         let ctx = test_context::context("render", json!({}));
 
         let ops = update(&ctx).expect("render");
@@ -483,9 +473,7 @@ mod tests {
     }
     #[test]
     fn an_unchanged_render_is_quiet_and_a_config_change_is_not() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = note(&directory, "note.md", "hello\n");
         let config = json!({
             "path": path.to_str().expect("utf8"),
@@ -498,9 +486,7 @@ mod tests {
         assert!(glyph(&first).is_some());
         let second = update(&ctx).expect("render");
         assert!(glyph(&second).is_none());
-        assert!(second.iter().any(
-            |op| matches!(op, Op::SetInterval { ms } if *ms == IDLE_INTERVAL_MS)
-        ));
+        assert!(has_interval(&second, IDLE_INTERVAL_MS));
         let forced = test_context::context("config_changed", config);
         let forced_ops = update(&forced).expect("render");
         assert!(glyph(&forced_ops).is_some());
@@ -508,24 +494,16 @@ mod tests {
 
     #[test]
     fn a_failed_watch_retries_and_then_parks_at_the_idle_interval() {
-        let _guard = test_context::lock();
-        reset();
-        let directory = test_context::temp_dir();
+        let (_guard, directory) = fresh();
         let path = directory.join("later/note.md");
         let ctx = context(&path, false);
         let first = update(&ctx).expect("render");
-        assert!(
-            first
-                .iter()
-                .any(|op| matches!(op, Op::SetInterval { ms } if *ms == RETRY_INTERVAL_MS))
-        );
+        assert!(has_interval(&first, RETRY_INTERVAL_MS));
         let parent = path.parent().expect("parent");
         fs::create_dir_all(parent).expect("note dir");
         fs::write(&path, "hello\n").expect("note");
         let second = update(&ctx).expect("render");
         assert!(glyph(&second).is_some());
-        assert!(second.iter().any(
-            |op| matches!(op, Op::SetInterval { ms } if *ms == IDLE_INTERVAL_MS)
-        ));
+        assert!(has_interval(&second, IDLE_INTERVAL_MS));
     }
 }

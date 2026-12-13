@@ -26,7 +26,7 @@ use serde_json::json;
 
 /// The state key the generated bridge watches. `noctalia_rs` builds it from the
 /// plugin id, so it stays `inkbit.state` while the id is `dontblameme/inkbit`.
-pub const STATE_KEY: &str = "inkbit.state";
+const STATE_KEY: &str = "inkbit.state";
 
 /// How long the note gets to settle after a write before it is read.
 const DEBOUNCE: Duration = Duration::from_millis(25);
@@ -40,7 +40,6 @@ struct Watching {
     /// repointed symlink or a replaced parent directory is picked up.
     source: PathBuf,
     path: PathBuf,
-    kind: Kind,
     section: Option<String>,
     parent_id: Option<(u64, u64)>,
     target_id: Option<(u64, u64)>,
@@ -126,7 +125,7 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
     drop(watching);
 
     bump();
-    let Ok(watcher) = start(&parent) else {
+    let Ok(watcher) = watch_parent(&parent) else {
         *lock(&WATCHER) = None;
         return false;
     };
@@ -134,7 +133,6 @@ pub fn configure(path: &Path, section: Option<&str>) -> bool {
     *lock(&WATCHING) = Some(Watching {
         source: path.to_path_buf(),
         path: resolved.clone(),
-        kind: Kind::of(path),
         section: section.map(str::to_owned),
         parent_id,
         target_id: identity(&resolved),
@@ -186,7 +184,7 @@ pub fn remember(state: State) -> bool {
     true
 }
 
-fn start(parent: &Path) -> notify::Result<RecommendedWatcher> {
+fn watch_parent(parent: &Path) -> notify::Result<RecommendedWatcher> {
     let (sender, receiver) = mpsc::channel();
     let config = Config::default().with_event_kinds(
         EventKindMask::CREATE
@@ -242,7 +240,7 @@ fn about_the_note(incoming: &notify::Result<Event>) -> Option<bool> {
 /// costs one read and publishes one tick.
 fn settle(receiver: &Receiver<bool>) {
     while let Ok(first) = receiver.recv() {
-        let rescan = drain(receiver, first);
+        let rescan = debounce(receiver, first);
         let watching = lock(&WATCHING).clone();
         let Some(target) = watching else {
             continue;
@@ -256,7 +254,7 @@ fn settle(receiver: &Receiver<bool>) {
         let moved = resolved != target.path || parent_id != target.parent_id;
         let state = note::read_with_kind(
             &resolved,
-            target.kind,
+            Kind::of(&target.source),
             target.section.as_deref(),
         );
         // A newer event, reconfigure, or stop landed during the read. The
@@ -271,7 +269,7 @@ fn settle(receiver: &Receiver<bool>) {
     }
 }
 
-fn drain(receiver: &Receiver<bool>, first: bool) -> bool {
+fn debounce(receiver: &Receiver<bool>, first: bool) -> bool {
     let mut rescan = first;
     let started = Instant::now();
     loop {
@@ -291,10 +289,9 @@ fn same_file(
     target: &Path,
     target_id: Option<(u64, u64)>,
 ) -> bool {
-    let by_name = path
-        .file_name()
-        .is_some_and(|name| Some(name) == target.file_name());
-    by_name || target_id.is_some_and(|id| identity(path) == Some(id))
+    path.file_name()
+        .is_some_and(|name| Some(name) == target.file_name())
+        || target_id.is_some_and(|id| identity(path) == Some(id))
 }
 
 fn emit(op: &Op) {
@@ -307,18 +304,26 @@ fn emit(op: &Op) {
 }
 
 #[cfg(test)]
-pub fn seen() -> Option<State> {
-    *lock(&SEEN)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::os::unix::fs::symlink;
 
+    use crate::note::Problem;
     use crate::test_context;
 
+    fn seen() -> Option<State> {
+        *lock(&SEEN)
+    }
+
+    fn wait_for(state: State) -> bool {
+        (0..100).any(|_| {
+            if seen() == Some(state) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+            false
+        })
+    }
     #[test]
     fn a_repointed_symlink_is_noticed() {
         let _guard = test_context::lock();
@@ -335,13 +340,7 @@ mod tests {
         fs::remove_file(&link).expect("unlink");
         symlink(&second, &link).expect("repoint");
 
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Empty) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let reached = wait_for(State::Empty);
         stop();
         assert!(reached);
     }
@@ -369,13 +368,7 @@ mod tests {
             })
         };
 
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Content) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let reached = wait_for(State::Content);
         stop_writer.store(true, AtomicOrdering::Relaxed);
         let _ = writer.join();
         stop();
@@ -384,7 +377,6 @@ mod tests {
 
     #[test]
     fn a_recreated_cross_directory_target_is_noticed() {
-        use crate::note::Problem;
         let _guard = test_context::lock();
         let directory = test_context::temp_dir();
         let link_dir = directory.join("links");
@@ -399,13 +391,7 @@ mod tests {
         let _ = remember(State::Content);
 
         fs::remove_file(&target).expect("delete target");
-        let deleted = (0..100).any(|_| {
-            if seen() == Some(State::Problem(Problem::MissingFile)) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let deleted = wait_for(State::Problem(Problem::MissingFile));
         assert!(deleted, "settle should notice the deletion");
 
         // The render after the delete tick reaches configure with the
@@ -413,21 +399,13 @@ mod tests {
         assert!(configure(&link, None));
 
         fs::write(&target, "").expect("recreate target");
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Empty) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let reached = wait_for(State::Empty);
         stop();
         assert!(reached);
     }
 
     #[test]
     fn a_repoint_to_a_missing_target_rewatches_the_new_directory() {
-        use crate::note::Problem;
-
         let _guard = test_context::lock();
         let directory = test_context::temp_dir();
         let link_dir = directory.join("links");
@@ -453,20 +431,13 @@ mod tests {
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&second, "").expect("create second target");
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Empty) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let reached = wait_for(State::Empty);
         stop();
         assert!(reached);
     }
 
     #[test]
     fn a_replaced_target_parent_is_rewatched_after_recreation() {
-        use crate::note::Problem;
         let _guard = test_context::lock();
         let directory = test_context::temp_dir();
         let target_dir = directory.join("targets");
@@ -485,13 +456,7 @@ mod tests {
         let _ = remember(State::Problem(Problem::MissingFile));
 
         fs::write(&target, "").expect("recreate target");
-        let reached = (0..100).any(|_| {
-            if seen() == Some(State::Empty) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-            false
-        });
+        let reached = wait_for(State::Empty);
         stop();
         assert!(reached);
     }
