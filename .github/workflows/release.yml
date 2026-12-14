@@ -31,13 +31,9 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      # The helper is static musl so it runs on every x86_64 Linux
-      # distribution. The flags are per target, so the host build scripts that
-      # cargo compiles keep the normal linker.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C link-self-contained=yes
     steps:
-      # A write deploy key is the actor that bypasses the main ruleset here.
       - name: Checkout repository
         uses: actions/checkout@v7
         with:

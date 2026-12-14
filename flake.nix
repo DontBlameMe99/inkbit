@@ -11,8 +11,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # The parity harness is a separate crate in this repository, not on
-    # crates.io, so it is built from the pinned source.
     noctalia-rs = {
       url = "github:lumi673/noctalia-rs";
       flake = false;
@@ -43,15 +41,11 @@
             "clippy"
             "rust-analyzer"
           ];
-          # The release helper, so `cargo build --target
-          # x86_64-unknown-linux-musl` works from the dev shell.
           targets = ["x86_64-unknown-linux-musl"];
         };
 
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
-        # The crate build reads noctalia.toml and embeds assets/, so the
-        # generated plugin directory is the only thing worth filtering out.
         src = lib.cleanSourceWith {
           src = ./.;
           filter = path: _type:

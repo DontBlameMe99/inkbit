@@ -1,9 +1,3 @@
-//! Real-host parity for the emitted plugin.
-//!
-//! These start a private headless Umbriel compositor and the real Noctalia
-//! shell, install `inkbit/`, write the note fixtures, and capture the real
-//! bar. Run them by hand with `cargo test --test parity -- --ignored`.
-
 use std::env;
 use std::fs;
 use std::path::Path;

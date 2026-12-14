@@ -1,5 +1,3 @@
-//! User-facing strings, keyed by the ids the manifest reads.
-
 #[rustfmt::skip]
 pub const TRANSLATIONS: &[(&str, &str)] = &[
     ("settings.path.label", "Note"),

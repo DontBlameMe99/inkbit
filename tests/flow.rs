@@ -1,6 +1,3 @@
-//! End-to-end test of the built plugin: the same spool protocol, entry
-//! dispatch, and config channel the Noctalia bridge uses.
-
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -194,7 +191,6 @@ fn widget_opens_the_note_with_xdg_open() {
     assert_eq!(ops, Vec::<Value>::new());
     assert!(wait_for_marker(&marker, path.to_str().expect("utf8")));
 
-    // A custom open command gets its words first and the path last.
     let kitty_marker = root.join("opened-by-kitty");
     let kitty = bin.join("kitty");
     fs::write(

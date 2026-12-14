@@ -18,8 +18,6 @@ use noctalia_rs::Plugin;
 use self::translations::TRANSLATIONS;
 use self::widget::update as widget;
 
-/// Locks plugin state, recovering from poisoning so a panic in one handler
-/// does not wedge every later event.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -76,9 +74,8 @@ pub fn run() -> ExitCode {
     code
 }
 
-/// noctalia-rs still lists `surface_variant` and `outline` as color roles,
-/// which the plugin validator rejects. Remove those lines from the bridge
-/// `emit` just wrote. Drop this once the crate stops emitting them.
+// noctalia-rs emits these color roles and the validator rejects them.
+// Drop this prune once the crate stops emitting them.
 const RETIRED: [&str; 2] = ["surface_variant", "outline"];
 
 fn prune_bridge_file(path: &Path) -> io::Result<()> {

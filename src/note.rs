@@ -1,11 +1,3 @@
-//! The watched note: which headings it has, and whether it holds content.
-//!
-//! Two dialects have pickable headings: Markdown (`#`, `##`, and setext
-//! `===` and `---` underlines) and Typst (`=`, `==`). Everything else is
-//! watched as a whole file, with no heading mode.
-//! A heading ends the section it belongs to when one of the same or a higher
-//! level follows, so nested subheadings stay part of their parent.
-
 use std::cell::RefCell;
 use std::env::var_os;
 use std::ffi::OsString;
@@ -27,7 +19,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The dialect for `path`. Only `.md`, `.markdown`, and `.typ` are markup.
     pub fn of(path: &Path) -> Self {
         match path.extension().and_then(|value| value.to_str()) {
             Some(value)
@@ -41,26 +32,19 @@ impl Kind {
         }
     }
 
-    /// Whether a section can be picked in this dialect.
     pub const fn markup(self) -> bool {
         matches!(self, Self::Markdown | Self::Typst)
     }
 }
 
-/// What the widget needs to draw.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
-    /// No path is configured, so there is nothing to watch.
     Unset,
-    /// The watched file, or the watched section, holds no text.
     Empty,
-    /// There is text to show.
     Content,
-    /// The note cannot be read, or the watched heading is not there.
     Problem(Problem),
 }
 
-/// The reason a note shows the error color.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
     MissingFile,
@@ -69,7 +53,6 @@ pub enum Problem {
     Unreadable,
 }
 
-/// The configured path, borrowed where the setting allows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TargetRef<'a> {
     None,
@@ -88,8 +71,6 @@ impl TargetRef<'_> {
     }
 }
 
-/// Resolves the configured path without allocating for an absolute path.
-/// The `HOME` lookup runs only for `~` paths.
 pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -109,13 +90,10 @@ pub fn resolve_ref(raw: &str) -> TargetRef<'_> {
     }
 }
 
-/// A `HOME` that is unset, empty, or relative cannot anchor an absolute
-/// path, so `~` stays unresolved instead of producing a relative one.
 fn usable_home(home: Option<OsString>) -> Option<OsString> {
     home.filter(|value| Path::new(value).is_absolute())
 }
 
-/// The `(dev, ino)` identity of the file at `path`, if it can be stat-ed.
 pub fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path)
         .ok()
@@ -132,9 +110,8 @@ fn under_home(home: &OsString, trimmed: &str) -> PathBuf {
         .trim_start_matches('/');
     Path::new(home).join(rest)
 }
-/// Identity of a file's contents for the scan cache. A write changes the
-/// size, the mtime, or the ctime at nanosecond resolution, and an atomic
-/// save changes the inode, so equal fingerprints mean equal contents.
+// Equal fingerprints mean equal contents: a write changes size,
+// mtime, ctime, or inode, including on atomic saves.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Fingerprint {
     len: u64,
@@ -209,12 +186,7 @@ fn cache_store(
     });
 }
 
-/// Reads `path`, treating it as `kind` instead of sniffing the extension.
-/// The watcher canonicalizes symlinks, so it passes the kind of the
-/// configured path to parse what the user picked. An unchanged file is
-/// answered from a fingerprint taken with `metadata`, without opening or
-/// scanning it. The scan itself reads large chunks and stops as soon as
-/// the answer cannot change any more.
+// Kind is the configured path's, whose extension can differ from the canonical target's.
 #[must_use]
 pub fn read_with_kind(path: &Path, kind: Kind, section: Option<&str>) -> State {
     match fs::metadata(path) {
@@ -266,8 +238,6 @@ fn scan_with_buffer(
     };
     let mut scan = Scan::new(kind, section);
     let mut partial: Vec<u8> = Vec::new();
-    // A CR at the end of a chunk waits for the next byte, which shows
-    // whether it ended a CRLF or a lone CR line.
     let mut held_cr = false;
     loop {
         let count = match file.read(buffer) {
@@ -323,7 +293,6 @@ fn scan_with_buffer(
     scan.finish()
 }
 
-/// Reports whether `text` holds content, optionally only under `section`.
 #[cfg(test)]
 pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -336,8 +305,6 @@ pub fn presence(text: &str, kind: Kind, section: Option<&str>) -> State {
     scan.finish()
 }
 
-/// One pass over a note's lines, answering as soon as the state can no longer
-/// change.
 struct Fence {
     marker: u8,
     len: usize,
@@ -345,10 +312,6 @@ struct Fence {
 
 type FenceRun<'a> = (u8, usize, &'a str);
 
-/// The previous line could be a setext title. Only whether it folds to the
-/// wanted heading is kept, and only while the section is not found yet. A
-/// setext heading at or above the found level ends the section whatever
-/// its title, so the text itself never needs to be stored.
 #[derive(Clone, Copy)]
 enum Pending {
     None,
@@ -358,7 +321,6 @@ enum Pending {
 struct Scan<'a> {
     kind: Kind,
     name: Option<&'a str>,
-    // `name` folded once, so matching a heading allocates nothing.
     wanted_folded: Option<String>,
     level: Option<usize>,
     fence: Option<Fence>,
@@ -381,7 +343,6 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The state, when `line` settles it.
     fn line(&mut self, mut line: &str) -> Option<State> {
         if self.first {
             self.first = false;
@@ -393,8 +354,6 @@ impl<'a> Scan<'a> {
         if !self.kind.markup() {
             return Some(State::Problem(Problem::MissingHeading));
         }
-        // A plain first character cannot open a fence, be a heading, or
-        // start a block, so the line can only be a setext candidate.
         if self.kind == Kind::Markdown
             && self.fence.is_none()
             && let Some(ch) = line.chars().next()
@@ -429,8 +388,6 @@ impl<'a> Scan<'a> {
         None
     }
 
-    /// `line` without its terminator. Invalid UTF-8 settles as unreadable,
-    /// so a state settled before bad bytes still wins.
     fn line_bytes(&mut self, raw: &[u8]) -> Option<State> {
         let line = match raw.last() {
             Some(b'\r') => {
@@ -456,8 +413,6 @@ impl<'a> Scan<'a> {
             })
     }
 
-    /// Updates fence state for a `str` line. Returns whether the line is a
-    /// fence delimiter, including one that opens or closes a fence.
     fn fence_line(&mut self, line: &str) -> bool {
         let Some(run) = fence_run(line) else {
             return false;
@@ -506,9 +461,6 @@ impl<'a> Scan<'a> {
         );
     }
 
-    /// Whether `title` folds to the wanted heading. The folded wanted text
-    /// is precomputed, so this compares streams and stops at the first
-    /// differing character instead of allocating both folded strings.
     fn matches_wanted(&self, title: &str) -> bool {
         let Some(wanted) = self.wanted_folded.as_deref() else {
             return false;
@@ -572,8 +524,6 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Case folding for matching, with whitespace runs collapsed. Lowercasing
-/// alone misses pairs like `STRASSE` and `Straße`, or a Greek final sigma.
 fn fold(text: &str) -> String {
     let mut folded = String::new();
     for word in text.split_whitespace() {
@@ -591,8 +541,6 @@ fn fold(text: &str) -> String {
     folded
 }
 
-/// Turns a heading setting into the text to match. A Markdown or Typst marker
-/// prefix is dropped when a space follows it, so `## Todo` and `= Later` work.
 pub fn normalized_section(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -658,8 +606,6 @@ fn setext_depth_ascii(line: &[u8]) -> Option<usize> {
     Some(if marker == b'=' { 1 } else { 2 })
 }
 
-/// Whether `line` could be the title line of a setext heading. Blank lines,
-/// indented code, and underline lines on their own are not titles.
 fn is_setext_candidate(line: &str) -> bool {
     !line.trim().is_empty() && is_setext_candidate_ascii(line.as_bytes())
 }
@@ -681,8 +627,6 @@ fn is_setext_candidate_ascii(line: &[u8]) -> bool {
     setext_depth_ascii(line).is_none()
 }
 
-/// Whether `rest` starts a list item or a blockquote. Such a line is a
-/// block of its own, so a following underline cannot make it a heading.
 fn is_block_start(rest: &[u8]) -> bool {
     match rest.first() {
         Some(b'>') => true,
@@ -819,7 +763,6 @@ mod tests {
             read_with_kind(&path, Kind::of(&path), None),
             State::Problem(Problem::Unreadable)
         );
-        // Content settled before invalid bytes stays content.
         let path = directory.join("settled.txt");
         fs::write(&path, b"x\n\xff\n").expect("note");
         assert_eq!(
@@ -897,7 +840,6 @@ mod tests {
         check("Todo\n===\n\n#\n", M, Some("Todo"), Empty);
         check("Todo\n---\n##\n", M, Some("Todo"), Empty);
         check("\n===\nTodo\n---\nx\n", M, Some("Todo"), Content);
-        // Section emptiness, nesting, and missing headings.
         check("## Todo\n\n## Later\nx\n", M, Some("Todo"), Empty);
         check("## Todo\n### Nested\n", M, Some("Todo"), Empty);
         check("# Title\n", P, Some("Title"), missing);
@@ -908,30 +850,23 @@ mod tests {
             Content,
         );
         check("## Other\nx\n", M, Some("Todo"), missing);
-        // An empty heading still ends the section above it.
         check("## Todo\n#\n", M, Some("Todo"), Empty);
         check("## Todo\n# ##\nx\n", M, Some("Todo"), Empty);
-        // Fences close only on the same marker, at least as long as the opener.
         check("````\n```\n## Todo\n````\nx\n", M, Some("Todo"), missing);
         check("```\n~~~\n## Todo\nx\n", M, Some("Todo"), missing);
         check("```\n```rust\n## Todo\nx\n", M, Some("Todo"), missing);
         check("```x```\n## Todo\nx\n", M, Some("Todo"), Content);
-        // Matching folds case and repeated whitespace.
         check("## Todo  List\nx\n", M, Some("Todo List"), Content);
         check("## Straße\nx\n", M, Some("STRASSE"), Content);
-        // A BOM does not hide the first heading.
         check("\u{feff}## Todo\nx\n", M, Some("Todo"), Content);
         check("\u{feff}\n", P, None, Empty);
-        // A BOM after blank lines is not a file BOM.
         check("\n\u{feff}## Todo\nx\n", M, Some("Todo"), missing);
         check("\n\u{feff}", P, None, Content);
-        // Fences follow the three-space indent rule.
         check("    ```\n## Todo\nx\n", M, Some("Todo"), Content);
         check("\t```\n## Todo\nx\n", M, Some("Todo"), Content);
         check("   ```\n## Todo\nx\n", M, Some("Todo"), missing);
         check("```\ncode\n    ```\n## Todo\nx\n", M, Some("Todo"), missing);
         check("```\ncode\n   ```\n## Todo\nx\n", M, Some("Todo"), Content);
-        // Thematic breaks are not setext titles.
         check("***\n===\nx\n", M, Some("***"), missing);
         check("## Todo\n***\n===\nx\n", M, Some("Todo"), Content);
         check("___\n---\nx\n", M, Some("___"), missing);
@@ -1049,7 +984,6 @@ mod tests {
                 );
             }
         }
-        // Pending content settles before invalid bytes on the next line.
         let path = directory.join("pending-before-invalid.md");
         fs::write(&path, b"## Todo\nLater\n\xff\n").expect("note");
         assert_eq!(

@@ -1,10 +1,3 @@
-//! Inkbit bar widget: the note's glyph, colored by the note's state.
-//!
-//! The bar only redraws when the note's state changed. A click opens the note
-//! with `xdg-open`. The watched heading comes from the widget settings, so a
-//! change arrives as a normal config event and the state tick stays the only
-//! push path from the watcher.
-
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -19,11 +12,9 @@ use crate::watch;
 
 const DEFAULT_GLYPH: &str = "note";
 const GLYPH_SIZE: u32 = 16;
-/// The host starts a 250ms update timer for every widget that defines
-/// `update()`. Nothing here polls, so the timer is parked at a day.
+// The host runs a 250ms timer for widgets that define update().
+// Nothing polls here, so park that timer at a day.
 const IDLE_INTERVAL_MS: u64 = 86_400_000;
-/// A failed watch gets no events, so the parked timer becomes a slow retry that
-/// lands on the normal render path and installs the watch again.
 const RETRY_INTERVAL_MS: u64 = 30_000;
 
 #[expect(
@@ -43,16 +34,15 @@ struct Drawn {
 
 static DRAWN: Mutex<Option<(Drawn, u64)>> = Mutex::new(None);
 
-/// Handles one widget event.
-///
-/// # Errors
-/// The signature matches the entry contract; this handler does not fail.
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "the signature matches the entry contract and this handler does not fail"
+)]
 pub fn update(ctx: &Context) -> Result<Vec<Op>> {
     match ctx.event.as_str() {
         "click" => Ok(open_note(ctx)),
         "render" => Ok(render(ctx, false)),
-        // Lifecycle events can drop the bar node host-side, so redraw in full
-        // even when the cached draw still matches.
+        // Lifecycle events can drop the bar node host-side, so redraw anyway.
         "enable" | "open" | "outputs_changed" | "refresh"
         | "config_changed" => Ok(render(ctx, true)),
         "close" | "exit" => {
@@ -119,8 +109,6 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     let heading = heading_cow.as_deref().and_then(note::normalized_section);
 
     if !force && unchanged(ctx, raw.trim(), glyph, heading, hide_empty) {
-        // Rearm the timer without redrawing. `unchanged` only holds while
-        // watching, so the idle interval is the one to rearm.
         return vec![Op::set_interval(IDLE_INTERVAL_MS)];
     }
 
@@ -128,8 +116,6 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     let (state, watch_failed, generation) = observe(&target, heading);
     let source = raw.trim();
     let mut cache = lock(&DRAWN);
-    // Compare borrowed values first, so a tick that changed nothing about
-    // the frame allocates no `Drawn` to throw away.
     if !force
         && cache.as_ref().is_some_and(|(cached, _)| {
             cached.state == state
@@ -174,10 +160,8 @@ fn render(ctx: &Context, force: bool) -> Vec<Op> {
     ops
 }
 
-/// Reads the note and returns its state, whether watching failed, and the
-/// watch generation sampled before the read. Sampling before the read means
-/// a write that lands during the read advances the generation past the
-/// returned value, so the frame is never stamped current over a stale read.
+// Sample the generation before reading so a write during the read
+// advances it and the stale state is never stamped current.
 fn observe(
     target: &TargetRef<'_>,
     heading: Option<&str>,
@@ -194,8 +178,7 @@ fn observe(
     let resolved = watch::configure(path, heading);
     let mut generation = watch::generation();
     watch::forget();
-    // Read the resolved path so this read shares the fingerprint cache
-    // entry the watcher settle read used.
+    // Read the resolved path, sharing the watcher settle's fingerprint cache entry.
     let read_path = resolved.as_deref().unwrap_or(path);
     let mut state = note::read_with_kind(read_path, Kind::of(path), heading);
     let mut attempts = 0_usize;
@@ -207,9 +190,6 @@ fn observe(
     let _ = watch::remember(state);
     (state, resolved.is_none(), generation)
 }
-/// Whether the last drawn frame still matches this render, checked against
-/// borrowed config values so an unchanged render allocates nothing. The
-/// watch generation covers file changes, so no disk access happens here.
 fn unchanged(
     ctx: &Context,
     source: &str,
