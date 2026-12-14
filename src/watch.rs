@@ -1,10 +1,5 @@
-//! Watching the note without waking up while nothing happens.
-//!
-//! One inotify watcher sits on the note's parent directory, so a file that is
-//! created later, replaced by an editor's atomic save, or deleted is still
-//! noticed. When the note's state changes the watcher publishes a state tick.
-//! The host delivers that tick back as a render, so every bar op still comes
-//! out of the normal request path and nothing polls.
+//! Watch the parent directory, not the note file, so creation, deletion,
+//! and atomic saves that replace the inode are still noticed.
 
 use std::fs;
 use std::io::{self, Write};
@@ -24,20 +19,13 @@ use notify::{
 };
 use serde_json::json;
 
-/// The state key the generated bridge watches. `noctalia_rs` builds it from the
-/// plugin id, so it stays `inkbit.state` while the id is `dontblameme/inkbit`.
 const STATE_KEY: &str = "inkbit.state";
 
-/// How long the note gets to settle after a write before it is read.
 const DEBOUNCE: Duration = Duration::from_millis(25);
-/// The longest a settle waits before publishing an intermediate state, so a
-/// writer that never pauses cannot starve the display.
 const SETTLE_MAX: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 struct Watching {
-    /// The configured path. Resolution is redone on every configure, so a
-    /// repointed symlink or a replaced parent directory is picked up.
     source: PathBuf,
     path: PathBuf,
     section: Option<String>,
@@ -48,11 +36,8 @@ struct Watching {
 static WATCHING: Mutex<Option<Watching>> = Mutex::new(None);
 static WATCHER: Mutex<Option<RecommendedWatcher>> = Mutex::new(None);
 static SEEN: Mutex<Option<State>> = Mutex::new(None);
-/// Bumped on every accepted note event and every watch change, so a render
-/// can tell an unchanged note from a changed one without touching the disk.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// The current generation of the watched note.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
@@ -66,19 +51,10 @@ fn update_section(current: &mut Watching, section: Option<&str>) {
         bump();
     }
 }
-/// Points the watcher at `path`. Returns the resolved path to read the note
-/// from, or `None` when watching failed and the widget will only refresh on
-/// its own events. Reading the resolved path makes the render read and the
-/// watcher settle read share one fingerprint cache entry, so a symlinked
-/// note is not scanned twice per save.
-///
-/// Repointing a symlink that lives in another directory generates no event
-/// on the resolved parent watch, so it is picked up at the next render that
-/// reaches `configure`: a forced or generation-changed one.
+// Repointing a symlink in another directory raises no event on the
+// resolved parent watch. Forced or generation-changed renders notice.
 pub fn configure(path: &Path, section: Option<&str>) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok();
-    // With no canonical path the symlink target itself is the intended
-    // path, so a later creation lands on a watched parent.
     let intended = if canonical.is_none() {
         intended_target(path)
     } else {
@@ -100,10 +76,6 @@ pub fn configure(path: &Path, section: Option<&str>) -> Option<PathBuf> {
             && current.path == resolved
             && current.parent_id == parent_id
     });
-    // The target is gone. Keeping the current watch is only right when the
-    // symlink still points at the current target and its parent directory
-    // is still the same inode. A repointed link or a replaced parent falls
-    // through and rewatches the intended path instead of parking forever.
     let reuse = !unchanged
         && canonical.is_none()
         && watching.as_ref().is_some_and(|current| {
@@ -116,8 +88,6 @@ pub fn configure(path: &Path, section: Option<&str>) -> Option<PathBuf> {
     if unchanged || reuse {
         if let Some(current) = watching.as_mut() {
             update_section(current, section);
-            // On the reuse path the target is deleted, so its old inode
-            // identity is stale.
             current.target_id =
                 if unchanged { identity(&resolved) } else { None };
         }
@@ -142,9 +112,6 @@ pub fn configure(path: &Path, section: Option<&str>) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// The path a symlink at `source` points at, resolved lexically against
-/// the link's parent directory. Used only when the target cannot be
-/// canonicalized yet, so no filesystem access beyond the link itself.
 fn intended_target(source: &Path) -> Option<PathBuf> {
     let target = fs::read_link(source).ok()?;
     let joined = if target.is_absolute() {
@@ -168,7 +135,6 @@ fn intended_target(source: &Path) -> Option<PathBuf> {
     }
     Some(normalized)
 }
-/// Stops watching, used when no note is configured and on exit.
 pub fn stop() {
     *lock(&WATCHING) = None;
     *lock(&WATCHER) = None;
@@ -176,7 +142,6 @@ pub fn stop() {
     bump();
 }
 
-/// Records the state that was last handled. Returns whether it changed.
 pub fn remember(state: State) -> bool {
     let mut seen = lock(&SEEN);
     if *seen == Some(state) {
@@ -186,7 +151,6 @@ pub fn remember(state: State) -> bool {
     true
 }
 
-/// Forgets the handled state, so the next settle read reports a change.
 pub fn forget() {
     *lock(&SEEN) = None;
 }
@@ -213,8 +177,6 @@ fn watch_parent(parent: &Path) -> notify::Result<RecommendedWatcher> {
     thread::spawn(move || settle(&receiver));
     Ok(watcher)
 }
-/// Whether an event means the note has to be read again. A watcher error counts
-/// too: events may have been dropped and the state is no longer trustworthy.
 fn about_the_note(incoming: &notify::Result<Event>) -> Option<bool> {
     let Ok(event) = incoming else {
         return Some(true);
@@ -243,8 +205,6 @@ fn about_the_note(incoming: &notify::Result<Event>) -> Option<bool> {
     hit.then_some(rescan)
 }
 
-/// Reads once the writes have stopped, so a save that arrives as several events
-/// costs one read and publishes one tick.
 fn settle(receiver: &Receiver<bool>) {
     while let Ok(first) = receiver.recv() {
         let rescan = debounce(receiver, first);
@@ -264,8 +224,6 @@ fn settle(receiver: &Receiver<bool>) {
             Kind::of(&target.source),
             target.section.as_deref(),
         );
-        // A newer event, reconfigure, or stop landed during the read. The
-        // read may be stale, and the queued event settles it again.
         if generation() != sampled {
             continue;
         }
@@ -368,8 +326,6 @@ mod tests {
         assert!(configure(&path, None).is_some());
         let _ = remember(State::Content);
 
-        // Recreate the note under a new inode with the same state. The
-        // settle that follows must refresh the tracked inode identity.
         let staged = directory.join("staged.md");
         fs::write(&staged, "text").expect("staged note");
         fs::remove_file(&path).expect("delete note");
@@ -444,7 +400,6 @@ mod tests {
             fs::create_dir_all(dir).expect("dirs");
         }
 
-        // A deleted cross-directory target that comes back.
         let target = target_dir.join("real.md");
         fs::write(&target, "text").expect("target");
         let link = link_dir.join("link.md");
@@ -456,8 +411,6 @@ mod tests {
         let deleted = wait_for(State::Problem(Problem::MissingFile));
         assert!(deleted, "settle should notice the deletion");
 
-        // The render after the delete tick reaches configure with the
-        // target still gone. It must keep watching the target directory.
         assert!(configure(&link, None).is_some());
 
         fs::write(&target, "").expect("recreate target");
@@ -466,7 +419,6 @@ mod tests {
         stop();
         assert!(reached, "recreated target, seen {last:?}");
 
-        // A repoint to a missing target in another directory.
         let first = first_dir.join("real.md");
         fs::write(&first, "text").expect("first target");
         let link = link_dir.join("link2.md");
@@ -474,8 +426,6 @@ mod tests {
         assert!(configure(&link, None).is_some());
         let _ = remember(State::Content);
 
-        // Delete the target and repoint the link at a missing file in
-        // another directory before the next configure.
         fs::remove_file(&first).expect("delete first target");
         let second = second_dir.join("other.md");
         fs::remove_file(&link).expect("unlink");
@@ -491,9 +441,6 @@ mod tests {
         stop();
         assert!(reached, "repointed target, seen {last:?}");
 
-        // A replaced target parent, recreated before the next configure.
-        // The old parent is renamed aside instead of deleted so its inode
-        // stays alive and the new parent cannot reuse its identity.
         let parent_dir = directory.join("parent");
         let moved_dir = directory.join("parent-old");
         fs::create_dir(&parent_dir).expect("parent dir");
@@ -504,8 +451,6 @@ mod tests {
 
         fs::rename(&parent_dir, &moved_dir).expect("move parent");
         fs::create_dir(&parent_dir).expect("recreate parent");
-        // Deleting inside the moved directory settles the old watcher
-        // against the now-missing target path.
         fs::remove_file(moved_dir.join("note.md"))
             .expect("delete moved target");
         let gone = wait_for(State::Problem(Problem::MissingFile));
@@ -585,7 +530,6 @@ mod tests {
         fs::create_dir_all(parent).expect("parent dir");
         assert!(configure(&missing, None).is_some());
         assert!(lock(&WATCHING).is_some());
-        // Reconfiguring the same note only updates the section.
         assert!(configure(&missing, Some("Todo")).is_some());
         let watching = lock(&WATCHING);
         let installed = watching.as_ref().expect("watching installed");
