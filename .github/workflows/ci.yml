@@ -18,6 +18,7 @@ jobs:
   validate:
     name: Plugin manifest
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -31,6 +32,7 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -40,26 +42,34 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Check formatting
         run: cargo fmt --all --check
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --locked
+
+      - name: Check docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Check CI scripts
+        run: |
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" \
+            python3 -m py_compile .github/scripts/*.py
 
       - name: Check the catalog matches the manifest
         run: python3 .github/scripts/check-catalog.py
 
-      - name: Check licenses and advisories
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-
       - name: Check the generated plugin directory
         run: |
-          cargo run --release -- emit "$RUNNER_TEMP/plugin" inkbit-helper
+          cargo run --release --locked -- emit "$RUNNER_TEMP/plugin" inkbit-helper
           diff -r --exclude=inkbit-helper "$RUNNER_TEMP/plugin" inkbit
 
       - name: Check the committed helper
@@ -70,3 +80,16 @@ jobs:
             exit 1
           fi
           echo "inkbit-helper is statically linked"
+
+  deny:
+    name: Licenses and advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check licenses and advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
