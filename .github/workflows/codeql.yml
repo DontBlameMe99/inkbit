@@ -10,12 +10,7 @@ on:
       - ".github/workflows/codeql.yml"
   pull_request:
     branches: [main]
-    paths:
-      - "**/*.rs"
-      - "**/Cargo.toml"
-      - "**/Cargo.lock"
-      - ".github/workflows/codeql.yml"
-  # The main ruleset wants a CodeQL result even on PRs the paths filter skips.
+    # The main ruleset requires a CodeQL result on every PR.
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * 1"
